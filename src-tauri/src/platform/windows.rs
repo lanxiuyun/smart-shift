@@ -566,17 +566,16 @@ fn classify_snapshot_transition(
         // Safety net: if the caret touches a pinyin block that is being typed right
         // now, suppress switching even when only the cursor moved (Microsoft Pinyin
         // keeps the caret inside the composition and Left/Right moves it, and
-        // selection ranges can change mid-composition). Recency separates live
-        // pinyin from parked committed text, so the neighbouring character does
-        // not matter: it may be CJK, a digit, a space, punctuation, or an emoji.
-        // Sources that report composed text keep the unconditional CJK-adjacency
-        // fallback as well.
-        let pinyin_composition = (recent_text_edit
+        // selection ranges can change mid-composition). Recency is the only signal:
+        // a parked lowercase run is ordinary committed text even when CJK surrounds
+        // it, and the neighbouring character does not matter (CJK, digit, space,
+        // punctuation, emoji). This replaces the old unconditional CJK-adjacency
+        // heuristic, which swallowed deliberate cursor moves inside committed
+        // mixed lines (e.g. "这三个bug好像").
+        if recent_text_edit
             && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
-                .is_some())
-            || (current_text.source != "win32_edit"
-                && looks_like_active_pinyin_composition(current_text));
-        if pinyin_composition {
+                .is_some()
+        {
             return SnapshotTransition::Ignore;
         }
 
@@ -912,21 +911,6 @@ fn pinyin_run_at_caret(line_text: &str, cursor_chars: usize) -> Option<(usize, u
     } else {
         Some((start, end))
     }
-}
-
-/// Detect if the text around the caret looks like an active pinyin composition
-/// block (lowercase ASCII surrounded by CJK characters).
-/// This is used as a fallback when the VS Code extension reports composing=false
-/// but the line text clearly still contains unfinished pinyin.
-fn looks_like_active_pinyin_composition(snapshot: &TextSnapshot) -> bool {
-    let Some((start, end)) =
-        pinyin_run_at_caret(&snapshot.line_text, snapshot.line_cursor_chars)
-    else {
-        return false;
-    };
-
-    let chars: Vec<char> = snapshot.line_text.chars().collect();
-    (start > 0 && is_cjk(chars[start - 1])) || (end < chars.len() && is_cjk(chars[end]))
 }
 
 fn is_weak_signal_line(snapshot: &TextSnapshot) -> bool {
@@ -3716,7 +3700,7 @@ mod tests {
         current.text_snapshot.selection_end_utf16 = 5;
 
         assert_eq!(
-            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3913,6 +3897,37 @@ mod tests {
         current.text_snapshot.line_cursor_utf16 = 0;
         current.text_snapshot.line_cursor_chars = 0;
 
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn emits_parked_three_letter_word_between_cjk_for_uia_source() {
+        // "这三个bug好像" in a UIA/Chromium app: the word is CJK-adjacent but has
+        // been parked, so moving the caret into it must re-classify. The old
+        // unconditional CJK-adjacency fallback swallowed every move here.
+        let mut previous = snapshot("嗯，这三个bug好像都修好了。");
+        previous.text_snapshot.source = "uia_text_pattern";
+        previous.text_snapshot.document_len_utf16 = 332;
+        previous.text_snapshot.selection_start_utf16 = 66;
+        previous.text_snapshot.selection_end_utf16 = 66;
+        previous.text_snapshot.line_index = 1;
+        previous.text_snapshot.line_cursor_utf16 = 6;
+        previous.text_snapshot.line_cursor_chars = 6;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 67;
+        current.text_snapshot.selection_end_utf16 = 67;
+        current.text_snapshot.line_cursor_utf16 = 7;
+        current.text_snapshot.line_cursor_chars = 7;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::SnapshotTransition::Emit
+        );
         assert_eq!(
             super::classify_snapshot_transition(Some(&previous), &current, false, true),
             super::SnapshotTransition::Ignore
@@ -4293,69 +4308,5 @@ mod tests {
             attempts: Vec::new(),
         };
         assert!(!looks_like_ime_composition(&previous, &current));
-    }
-
-    #[test]
-    fn detects_active_pinyin_for_mixed_cjk_ascii_line() {
-        let snapshot = TextSnapshot {
-            source: "test",
-            document_len_utf16: 10,
-            selection_start_utf16: 0,
-            selection_end_utf16: 0,
-            line_index: 0,
-            line_cursor_utf16: 4,
-            line_cursor_chars: 4,
-            line_text: "中文ces中文".to_string(),
-            attempts: Vec::new(),
-        };
-        assert!(super::looks_like_active_pinyin_composition(&snapshot));
-    }
-
-    #[test]
-    fn rejects_active_pinyin_when_caret_is_outside_ascii_run() {
-        let snapshot = TextSnapshot {
-            source: "test",
-            document_len_utf16: 17,
-            selection_start_utf16: 0,
-            selection_end_utf16: 0,
-            line_index: 0,
-            line_cursor_utf16: 6,
-            line_cursor_chars: 6,
-            line_text: "ceecece 测测测cece测".to_string(),
-            attempts: Vec::new(),
-        };
-        assert!(!super::looks_like_active_pinyin_composition(&snapshot));
-    }
-
-    #[test]
-    fn rejects_active_pinyin_for_pure_english_line() {
-        let snapshot = TextSnapshot {
-            source: "test",
-            document_len_utf16: 10,
-            selection_start_utf16: 0,
-            selection_end_utf16: 0,
-            line_index: 0,
-            line_cursor_utf16: 0,
-            line_cursor_chars: 0,
-            line_text: "hello world".to_string(),
-            attempts: Vec::new(),
-        };
-        assert!(!super::looks_like_active_pinyin_composition(&snapshot));
-    }
-
-    #[test]
-    fn rejects_active_pinyin_for_pure_cjk_line() {
-        let snapshot = TextSnapshot {
-            source: "test",
-            document_len_utf16: 10,
-            selection_start_utf16: 0,
-            selection_end_utf16: 0,
-            line_index: 0,
-            line_cursor_utf16: 0,
-            line_cursor_chars: 0,
-            line_text: "变成中文".to_string(),
-            attempts: Vec::new(),
-        };
-        assert!(!super::looks_like_active_pinyin_composition(&snapshot));
     }
 }

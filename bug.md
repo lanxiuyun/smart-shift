@@ -383,7 +383,8 @@ Switch   applied  reason=mode_changed  after=english
 - 「最近 3 秒内有文本编辑 + 光标紧贴拼音块 → 按活组合处理」规则**适用于所有来源**，
   且**邻居字符不限**：汉字、数字、空格、标点、emoji 都可以（组合块本身只由
   小写字母和撇号组成，邻居不参与判定）。
-- 非 `win32_edit` 来源仍额外保留原来的「拼音块左右贴汉字」无条件兜底。
+- 非 `win32_edit` 来源仍额外保留原来的「拼音块左右贴汉字」无条件兜底
+  （该无条件兜底已在 Bug 8 中移除）。
 - 回归测试：
   - `ignores_caret_move_inside_fresh_pinyin_next_to_digits`
   - `emits_caret_move_inside_parked_pinyin_next_to_digits`
@@ -401,3 +402,50 @@ cd src-tauri && cargo test
 （超过 3 秒）的文本光标移动仍会正常触发分类。
 
 
+
+---
+
+## Bug 8：已提交的短英文词夹在汉字之间时移动光标不触发事件
+
+**日期**：2026-11-28
+
+### 现象
+
+在 UIA/Chromium 类应用（聊天输入框、未装扩展的 VS Code 等）中，
+把光标移进/移出 `嗯，这三个bug好像都修好了。` 的 `bug`（3 个字母、左右都是汉字）
+不产生任何事件，输入法不会切换；而同一句里前后有空格的 `event` 却正常触发。
+
+同一句话在记事本（`win32_edit`）里逐字移动光标时事件正常，说明问题只出在
+非原生来源的兜底逻辑。
+
+### 根因
+
+`looks_like_active_pinyin_composition` 对非 `win32_edit` 来源**无条件生效**：
+只要光标紧贴的小写 ASCII 块左右有汉字就 `Ignore`，不检查是否真的处于组合状态。
+该启发式原本用于“扩展报告 composing=false 但文本里确实还有拼音”的场景，
+但已提交的混合文本与活组合在纯文本上完全同形，导致已提交的 `bug`、`ces`
+等短英文词把光标移动全部吞掉。
+
+### 修复
+
+- 删除 `looks_like_active_pinyin_composition` 及其 4 个单元测试。
+- 光标移动的唯一组合判定改为：**最近 3 秒内有文本编辑 + 光标紧贴拼音块**
+  （所有来源一致，邻居字符不限）。
+- `ignores_transition_when_cursor_moves_inside_pinyin_composition`
+  改为传 `recent_text_edit = true`，保持“活组合不触发”的语义。
+- 新增回归测试 `emits_parked_three_letter_word_between_cjk_for_uia_source`
+  （parked → `Emit`，recent → `Ignore`）。
+
+### 权衡
+
+组合中停顿超过 3 秒再按方向键，在 UIA 应用里会被当作已提交文本而触发切换；
+与 Bug 6 的权衡一致。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+127 项测试全部通过。已提交短英文词内移动光标恢复触发；活组合（3 秒内输入）
+仍不触发。
