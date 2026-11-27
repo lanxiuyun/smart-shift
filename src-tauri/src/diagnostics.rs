@@ -1,3 +1,4 @@
+use crate::i18n::{fill, Language};
 use crate::ime::InputMode;
 use crate::platform::windows::WindowsImeController;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -10,7 +11,8 @@ pub struct StartupCheckResult {
     pub errors: Vec<String>,
 }
 
-pub fn run_startup_checks() -> StartupCheckResult {
+pub fn run_startup_checks(language: Language) -> StartupCheckResult {
+    let texts = language.texts();
     let mut errors = Vec::new();
 
     // Check IME read
@@ -20,7 +22,7 @@ pub fn run_startup_checks() -> StartupCheckResult {
             true
         }
         Err(e) => {
-            errors.push(format!("IME read failed: {e}"));
+            errors.push(fill(texts.startup_ime_read_failed, "error", e));
             false
         }
     };
@@ -32,7 +34,7 @@ pub fn run_startup_checks() -> StartupCheckResult {
             true
         }
         Err(e) => {
-            errors.push(format!("UIA unavailable: {e}"));
+            errors.push(fill(texts.startup_uia_unavailable, "error", e));
             false
         }
     };

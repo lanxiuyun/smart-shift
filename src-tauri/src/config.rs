@@ -1,8 +1,10 @@
+use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
-use tauri::Wry;
-use tauri_plugin_store::Store;
+use std::fs;
+use std::path::PathBuf;
 
-const CONFIG_KEY: &str = "app_config";
+const CONFIG_FILE: &str = "config.json";
+const LEGACY_CONFIG_KEY: &str = "app_config";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
@@ -11,6 +13,8 @@ pub struct AppConfig {
     pub auto_start: bool,
     pub blacklist: Vec<String>,
     pub whitelist_mode: bool,
+    #[serde(default)]
+    pub language: Language,
 }
 
 impl Default for AppConfig {
@@ -21,6 +25,7 @@ impl Default for AppConfig {
             auto_start: true,
             blacklist: Vec::new(),
             whitelist_mode: false,
+            language: Language::Zh,
         }
     }
 }
@@ -44,25 +49,83 @@ impl AppConfig {
     }
 }
 
-pub fn init_default_config(store: &Store<Wry>) {
-    if store.get(CONFIG_KEY).is_none() {
-        let default = serde_json::to_value(AppConfig::default()).unwrap();
-        store.set(CONFIG_KEY, default);
-        let _ = store.save();
+pub fn config_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "LOCALAPPDATA is not available".to_string())?;
+    Ok(base.join("smart-shift"))
+}
+
+pub fn config_path() -> Result<PathBuf, String> {
+    Ok(config_dir()?.join(CONFIG_FILE))
+}
+
+pub fn load_config() -> AppConfig {
+    if let Ok(path) = config_path() {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(config) = serde_json::from_str(&text) {
+                return config;
+            }
+        }
     }
+
+    if let Some(config) = load_legacy_tauri_config() {
+        let _ = save_config(&config);
+        return config;
+    }
+
+    AppConfig::default()
 }
 
-pub fn load_config(store: &Store<Wry>) -> AppConfig {
-    store
-        .get(CONFIG_KEY)
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_config(store: &Store<Wry>, config: &AppConfig) -> Result<(), String> {
+pub fn save_config(config: &AppConfig) -> Result<(), String> {
     config.validate()?;
-    let value = serde_json::to_value(config).map_err(|e| e.to_string())?;
-    store.set(CONFIG_KEY, value);
-    store.save().map_err(|e| e.to_string())?;
+    let dir = config_dir()?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create config directory {}: {e}", dir.display()))?;
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let path = dir.join(CONFIG_FILE);
+    fs::write(&path, text)
+        .map_err(|e| format!("failed to write config file {}: {e}", path.display()))?;
     Ok(())
+}
+
+fn load_legacy_tauri_config() -> Option<AppConfig> {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    let path = base.join("com.lanxiuyun.smart-shift").join(CONFIG_FILE);
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(value.get(LEGACY_CONFIG_KEY)?.clone()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_without_language_defaults_to_chinese() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{
+                "poll_interval_ms": 250,
+                "debug_mode": false,
+                "auto_start": true,
+                "blacklist": [],
+                "whitelist_mode": false
+            }"#,
+        )
+        .expect("config without language should deserialize");
+
+        assert_eq!(config.language, Language::Zh);
+    }
+
+    #[test]
+    fn language_round_trips_through_json() {
+        let mut config = AppConfig::default();
+        config.language = Language::En;
+
+        let json = serde_json::to_string(&config).expect("serialize config");
+        assert!(json.contains("\"language\":\"en\""));
+
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed.language, Language::En);
+    }
 }

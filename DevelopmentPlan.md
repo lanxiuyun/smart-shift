@@ -13,7 +13,7 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 
 **目标用户**：程序员、文字工作者、需要在中文和英文/代码间频繁切换输入法的人。
 
-**分发形态**：对外发布的 Windows 桌面应用，通过 `.msi` / `.exe` 安装包分发。
+**分发形态**：对外发布的 Windows 桌面应用，当前以 `.exe` 分发；安装包和自动更新后续再补。
 
 ---
 
@@ -21,8 +21,9 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 
 | 决策项 | 结论 |
 |--------|------|
-| `command/` 命运 | **彻底废弃**。所有功能迁移到 Tauri 应用，不再维护 CLI 版本 |
-| 前端角色 | **混合常驻模式**。启动后进入托盘，主窗口作为状态/日志/配置面板 |
+| `command/` 命运 | **彻底废弃**。所有功能迁移到原生桌面应用，不再维护 CLI 版本 |
+| 桌面框架 | **eframe/egui 原生 UI**。已移除 Tauri、Vue、Vite 和 WebView |
+| 面板角色 | **混合常驻模式**。启动后进入托盘，egui 窗口作为状态/日志/配置面板 |
 | 发布范围 | **对外发布**。需考虑兼容性、首次引导、安装包、文档 |
 | 弱信号策略 | **空白行默认中文**。分类器默认偏向中文，直到出现明确英文信号 |
 | Monaco 编辑器策略 | **VS Code 扩展 + Named Pipe**。UIA TextPattern 对 Monaco 不可用，扩展提供可靠文本提取 |
@@ -31,15 +32,15 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 
 ## Phase 1：可运行应用（P0）
 
-目标：Tauri 应用达到并超过原有 `command/` 的能力，可日常自用。
+目标：原生桌面应用达到并超过原有 `command/` 的能力，可日常自用。
 
-### Rust 后端
+### 应用与托盘
 - [x] **托盘集成**
-  - Tauri v2 TrayIcon，启动后默认不弹主窗口
-  - 托盘菜单：Open（打开主窗口）、Pause / Resume、Exit
+  - `tray-icon` + muda 菜单，启动后默认不弹主窗口
+  - 托盘菜单：Open（打开主窗口）、Pause / Resume、Quit
   - 关闭主窗口时隐藏到托盘，不退出应用
 - [x] **watcher 事件推送**
-  - 每次触发时通过 `AppHandle::emit` 发送事件到前端
+  - 每次触发时通过 `WatcherEventSink` 推送事件到 `SharedState`，egui 请求重绘
   - 事件内容：行文本、current_mode、target_mode、切换结果、原因
 - [x] **分类器策略修正**
   - 将 `DefaultEnglish` 改为 `DefaultChinese`
@@ -47,7 +48,7 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 - [x] **优雅退出**
   - 应用退出时通知 watcher 线程停止，避免强制终止
 
-### Vue 前端
+### egui 面板
 - [x] **状态面板**
   - 显示 watcher 状态（监听中 / 已暂停）
   - 显示当前 IME 模式
@@ -57,11 +58,19 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
   - 支持 Debug 模式开关（显示窗口句柄、控件类名、焦点信息等）
 - [x] **分类测试工具**
   - 输入文本 + 光标位置，查看分类结果（模式 + 原因）
+- [x] **中英文界面切换**
+  - 字符串集中管理，默认中文
+  - 面板顶部切换语言，托盘菜单同步更新，语言写入配置
+- [x] **算法验收页**
+  - 3 组中英混排文本编辑器
+  - 光标移动/点击实时显示当前行、行号、列、当前字符、目标模式与原因
+  - 空白行/弱信号说明实际 watcher 会保持当前模式
 
 ### 构建
 - [x] `cargo check` 编译通过
-- [ ] `cargo tauri build` 产出可用安装包（待验证）
+- [x] `cargo build --release` 产出可用 exe
 - [x] Windows GUI subsystem，无控制台黑窗
+- [x] 单实例保护（命名互斥体）
 
 ---
 
@@ -70,31 +79,32 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 目标：从"能跑"进化到"可以放心长期驻留"，具备对外发布的基础条件。
 
 ### 可靠性
-- [ ] **日志落盘**
+- [x] **日志落盘**
   - watcher 事件写入本地日志文件（按日期轮转，保留最近 7 天）
   - 错误日志单独记录
   - 前端可一键打开日志文件夹
-- [ ] **启动自检**
+- [x] **启动自检**
   - 启动时检测 IME 读取链路是否可用
   - 检测 UIA / Win32 API 调用权限
   - 自检失败时给出明确提示（而非静默失败）
-- [ ] **watcher 线程守护**
+- [x] **watcher 线程守护**
   - watcher panic 时自动重启
   - 连续 panic 超过阈值则暂停并通知用户
 
 ### 配置
-- [ ] **配置持久化**（`tauri-plugin-store` 或本地 JSON）
+- [x] **配置持久化**（本地 JSON，兼容旧 Tauri 配置）
   - 轮询间隔（默认 250ms，范围 50-1000ms）
   - Debug 模式开关
   - 启动时是否自动开始监听
   - 弱信号默认语言（中文 / 英文 / 保持当前）
-- [ ] **应用级规则**
+- [x] **应用级规则**
   - 黑名单：在指定应用中禁用 watcher（如游戏全屏应用）
   - 白名单模式：只在指定应用中启用
 
 ### Bug 修复
 - [x] 修复「VS Code/Cursor 中文输入时误切英文」（IME 组合检测）
 - [x] 修复「VS Code/Cursor UIA TextPattern 返回单字符」（VS Code 扩展）
+- [x] 修复 UIA 逻辑行提取把字符偏移当字节偏移导致的 CJK panic
 - [ ] 修复「空白行输入一个字母后自动切回英文」
 - [ ] 修复「光标在换行符时，下一行空白/英语错误切换」
 - [ ] 修复「长文本换行后的光标追踪偏差」
@@ -106,9 +116,9 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 目标：达到可以对外发布、给非技术用户安装使用的水平。
 
 ### 安装与分发
-- [ ] 应用图标和版本信息
+- [x] 应用图标和版本信息
 - [ ] Windows 安装包（`.msi`）
-- [ ] 自动更新机制（`tauri-plugin-updater`）
+- [ ] 自动更新机制（方案待定）
 - [ ] 数字签名（可选，后期考虑）
 
 ### 首次体验
@@ -148,12 +158,15 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 - [x] 确认所有核心逻辑已复制到 `src-tauri/src/`
 - [x] 确认 `command/` 中的测试已迁移到 `src-tauri/src/platform/windows.rs`
 - [ ] 从仓库中删除 `command/` 文件夹（或移入 archive 分支）
-- [ ] 更新根目录 `README.md`，说明这是 Tauri 应用
-- [ ] 更新构建脚本，移除 `command/` 相关的 dev 脚本
+- [x] 更新根目录 `README.md`，说明这是 egui 原生应用
+- [x] 更新构建说明，移除 `command/` 和 Tauri 相关脚本
+- [x] 移除 Tauri/Vue 前端、`tauri.conf.json` 和 capabilities
 
 ---
 
-## 本次修改总结（Phase 1 完成）
+## 历史记录：Tauri Phase 1（已废弃）
+
+> 以下内容记录 Tauri 时期的实现，保留用于追溯。当前实现已迁移到 eframe/egui。
 
 ### 已完成的改动
 
@@ -181,7 +194,20 @@ Smart Shift 是一个 **Windows 平台的后台输入法自动切换工具**，�
 
 ### 下一步行动
 
-进入 Phase 2：
-1. 日志落盘（文件日志 + 前端查看）
-2. 配置持久化（轮询间隔、Debug 模式、启动自动监听）
-3. 修复已知 Bug（空白行输入字母误切换、换行符光标切换）
+1. 补 Windows 安装包/签名
+2. 修复已知 Bug（空白行输入字母误切换、换行符光标切换）
+3. 补首次启动引导和诊断报告导出
+
+---
+
+## 技术栈迁移（2026-11）
+
+- 移除 `tauri`、`tauri-plugin-store`、`tauri-plugin-opener`、`tauri.conf.json`、capabilities 和 `build.rs`。
+- 移除 Vue/Vite 前端、根目录 `package.json`、`pnpm-lock.yaml` 和 TypeScript 配置。
+- 根目录 `package.json` 重新加入，仅用于包装 `pnpm dev/build/test` 到 cargo 命令，不引入前端依赖。
+- 使用 eframe/egui 重写控制面板，托盘改用 `tray-icon` + muda。
+- 新增 `WatcherEventSink`，让 watcher 与 UI 解耦。
+- 配置改为 `%LOCALAPPDATA%\smart-shift\config.json`，首次启动迁移旧 Tauri 配置。
+- `windows` 升级到 0.62，与 eframe 0.37 的 wgpu 依赖对齐。
+- `cargo run -- --show` 用于开发时直接打开面板；默认仍启动到托盘。
+- 新增 `i18n.rs`，界面与托盘支持中英文，默认中文。

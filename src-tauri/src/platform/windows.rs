@@ -1,6 +1,7 @@
 use crate::classifier::{classify, Decision, DecisionReason};
 use crate::config::AppConfig;
 use crate::context::LineContext;
+use crate::events::WatcherEventSink;
 use crate::ime::InputMode;
 use crate::logger::EventLogger;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -13,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tauri::Emitter;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND as WinHwnd};
 
 use windows::Win32::System::Com::{
@@ -158,7 +158,7 @@ pub struct ForegroundWatcher {
     interval: Duration,
     debug: Arc<AtomicBool>,
     app_config: Arc<RwLock<AppConfig>>,
-    app_handle: Option<tauri::AppHandle>,
+    event_sink: Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<Arc<EventLogger>>,
 }
 
@@ -181,14 +181,14 @@ impl ForegroundWatcher {
         interval_ms: u64,
         debug: Arc<AtomicBool>,
         app_config: Arc<RwLock<AppConfig>>,
-        app_handle: Option<tauri::AppHandle>,
+        event_sink: Option<Arc<dyn WatcherEventSink>>,
         event_logger: Option<Arc<EventLogger>>,
     ) -> Self {
         Self {
             interval: Duration::from_millis(interval_ms.max(50)),
             debug,
             app_config,
-            app_handle,
+            event_sink,
             event_logger,
         }
     }
@@ -235,11 +235,17 @@ impl ForegroundWatcher {
                 Ok(snapshot) => {
                     last_error = None;
 
-                    // Emit VS Code extension debug events to frontend
-                    if let Some(app_handle) = &self.app_handle {
+                    if is_self_process(&snapshot.process_name) {
+                        last_snapshot = Some(snapshot);
+                        thread::sleep(self.interval);
+                        continue;
+                    }
+
+                    // Emit VS Code extension debug events to the UI
+                    if let Some(event_sink) = &self.event_sink {
                         let events = take_vscode_recent_events();
                         if !events.is_empty() {
-                            let _ = app_handle.emit("vscode-events", events);
+                            event_sink.vscode_events(events);
                         }
                     }
 
@@ -270,7 +276,7 @@ impl ForegroundWatcher {
                         print_snapshot(
                             &snapshot,
                             self.debug.load(Ordering::Relaxed),
-                            &self.app_handle,
+                            &self.event_sink,
                             self.event_logger.as_deref(),
                         );
                     }
@@ -313,11 +319,17 @@ impl ForegroundWatcher {
                 Ok(snapshot) => {
                     last_error = None;
 
-                    // Emit VS Code extension debug events to frontend
-                    if let Some(app_handle) = &self.app_handle {
+                    if is_self_process(&snapshot.process_name) {
+                        last_snapshot = Some(snapshot);
+                        thread::sleep(self.interval);
+                        continue;
+                    }
+
+                    // Emit VS Code extension debug events to the UI
+                    if let Some(event_sink) = &self.event_sink {
                         let events = take_vscode_recent_events();
                         if !events.is_empty() {
-                            let _ = app_handle.emit("vscode-events", events);
+                            event_sink.vscode_events(events);
                         }
                     }
 
@@ -339,7 +351,7 @@ impl ForegroundWatcher {
                         print_snapshot(
                             &snapshot,
                             self.debug.load(Ordering::Relaxed),
-                            &self.app_handle,
+                            &self.event_sink,
                             self.event_logger.as_deref(),
                         );
                     }
@@ -1161,6 +1173,23 @@ fn capture_text_snapshot(
     process_name: &str,
     foreground_title: &str,
 ) -> TextSnapshot {
+    if is_self_process(process_name) {
+        return TextSnapshot {
+            source: "unsupported",
+            document_len_utf16: 0,
+            selection_start_utf16: 0,
+            selection_end_utf16: 0,
+            line_index: 0,
+            line_cursor_utf16: 0,
+            line_cursor_chars: 0,
+            line_text: String::new(),
+            attempts: vec![TextReadAttempt {
+                source: "self_process",
+                result: TextReadResult::Unsupported("self_process"),
+            }],
+        };
+    }
+
     let mut attempts = Vec::new();
 
     // VS Code extension via Named Pipe (highest priority for Monaco editors)
@@ -1335,7 +1364,7 @@ fn read_uia_text(
         let pattern: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
         let selection = pattern.GetSelection()?;
         if selection.Length()? <= 0 {
-            return Err(windows::core::Error::from_win32());
+            return Err(windows::core::Error::from_thread());
         }
 
         let selected_range = selection.GetElement(0)?;
@@ -1418,31 +1447,14 @@ fn uia_range_to_line_snapshot(
     // UIA TextUnit_Line returns physical visible lines; for editors with soft wrap,
     // we prefer the logical line (between \n boundaries) so the classifier sees
     // the full line context rather than a fragment.
-    let (final_line_text, final_cursor_chars, final_cursor_utf16) =
-        if adapter.is_none() && document_text.contains('\n') {
-            let cursor_offset = document_prefix_text.chars().count();
-            let chars: Vec<char> = document_text.chars().collect();
-            let line_start = chars[..cursor_offset.min(chars.len())]
-                .iter()
-                .rposition(|&ch| ch == '\n')
-                .map(|pos| pos + 1)
-                .unwrap_or(0);
-            let line_end = chars[cursor_offset..]
-                .iter()
-                .position(|&ch| ch == '\n')
-                .map(|pos| cursor_offset + pos)
-                .unwrap_or(chars.len());
-            let logical_line: String = chars[line_start..line_end].iter().collect();
-            let cursor_in_line = cursor_offset.saturating_sub(line_start);
-            let cursor_in_line_utf16 = logical_line[..cursor_in_line.min(logical_line.len())]
-                .chars()
-                .collect::<String>()
-                .encode_utf16()
-                .count();
-            (logical_line, cursor_in_line, cursor_in_line_utf16)
-        } else {
-            (line_text, line_prefix_chars, line_prefix_utf16)
-        };
+    let mut final_values = (line_text, line_prefix_chars, line_prefix_utf16);
+    if adapter.is_none() && document_text.contains('\n') {
+        let cursor_offset = document_prefix_text.chars().count();
+        if let Some(values) = logical_line_at_char_offset(&document_text, cursor_offset) {
+            final_values = values;
+        }
+    }
+    let (final_line_text, final_cursor_chars, final_cursor_utf16) = final_values;
 
     Ok(TextSnapshot {
         source: "uia_text_pattern",
@@ -1504,6 +1516,32 @@ fn extract_line_from_document(document_text: &str, cursor_char_offset: usize) ->
     }
 
     Some(chars[line_start..line_end].iter().collect())
+}
+
+fn logical_line_at_char_offset(
+    document_text: &str,
+    cursor_char_offset: usize,
+) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = document_text.chars().collect();
+    if cursor_char_offset > chars.len() {
+        return None;
+    }
+
+    let line_start = chars[..cursor_char_offset]
+        .iter()
+        .rposition(|&ch| ch == '\n')
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let line_end = chars[cursor_char_offset..]
+        .iter()
+        .position(|&ch| ch == '\n')
+        .map(|pos| cursor_char_offset + pos)
+        .unwrap_or(chars.len());
+    let logical_line: String = chars[line_start..line_end].iter().collect();
+    let cursor_in_line = cursor_char_offset.saturating_sub(line_start);
+    let cursor_in_line_utf16 = utf16_len_of_char_prefix(&logical_line, cursor_in_line);
+
+    Some((logical_line, cursor_in_line, cursor_in_line_utf16))
 }
 
 const VSCODE_PIPE_PATH: &str = r"\\.\pipe\smart-shift-vscode";
@@ -1598,14 +1636,12 @@ fn capture_vscode_extension_text(_process_name: &str) -> Result<TextSnapshot, Te
             }
 
             let response = response.trim();
+            let response_chars = response.chars().count();
             log::info!(
-                "vscode_extension pipe raw response (len={}): {}",
+                "vscode_extension pipe raw response (bytes={}): {}{}",
                 response.len(),
-                if response.len() > 200 {
-                    &response[..200]
-                } else {
-                    response
-                }
+                truncate_chars(response, 200),
+                if response_chars > 200 { "..." } else { "" }
             );
 
             // Check for error response
@@ -1632,9 +1668,7 @@ fn capture_vscode_extension_text(_process_name: &str) -> Result<TextSnapshot, Te
                 return Err(TextReadResult::Failed("vscode_empty_doc"));
             }
 
-            let line_cursor_utf16 = line_text[..line_text.chars().take(cursor_chars).collect::<String>().len()]
-                .encode_utf16()
-                .count();
+            let line_cursor_utf16 = utf16_len_of_char_prefix(&line_text, cursor_chars);
 
             // Cache extension events for frontend display
             if !vs_response.recent_events.is_empty() {
@@ -1716,7 +1750,7 @@ fn uia_line_index(
 fn print_snapshot(
     snapshot: &ForegroundSnapshot,
     debug: bool,
-    app_handle: &Option<tauri::AppHandle>,
+    event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
 ) {
     println!();
@@ -1782,7 +1816,7 @@ fn print_snapshot(
             );
         }
 
-        print_snapshot_decision(snapshot, debug, app_handle, event_logger);
+        print_snapshot_decision(snapshot, debug, event_sink, event_logger);
     } else {
         println!("{}Line{}     unsupported", COLOR_YELLOW, STYLE_RESET);
         println!(
@@ -1802,7 +1836,7 @@ fn print_snapshot(
         }
 
         emit_watcher_event(
-            app_handle,
+            event_sink,
             event_logger,
             WatcherEvent {
                 line_text: String::new(),
@@ -1833,7 +1867,7 @@ fn print_snapshot(
 fn print_snapshot_decision(
     snapshot: &ForegroundSnapshot,
     debug: bool,
-    app_handle: &Option<tauri::AppHandle>,
+    event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
 ) {
     let edit = &snapshot.text_snapshot;
@@ -1860,7 +1894,7 @@ fn print_snapshot_decision(
                 );
 
                 emit_watcher_event(
-                    app_handle,
+                    event_sink,
                     event_logger,
                     WatcherEvent {
                         line_text: edit.line_text.clone(),
@@ -1910,7 +1944,7 @@ fn print_snapshot_decision(
             };
 
             emit_watcher_event(
-                app_handle,
+                event_sink,
                 event_logger,
                 WatcherEvent {
                     line_text: edit.line_text.clone(),
@@ -1955,7 +1989,7 @@ fn print_snapshot_decision(
             );
 
             emit_watcher_event(
-                app_handle,
+                event_sink,
                 event_logger,
                 WatcherEvent {
                     line_text: edit.line_text.clone(),
@@ -2003,12 +2037,12 @@ fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
 }
 
 fn emit_watcher_event(
-    app_handle: &Option<tauri::AppHandle>,
+    event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
     event: WatcherEvent,
 ) {
-    if let Some(app_handle) = app_handle {
-        let _ = app_handle.emit("watcher-event", event.clone());
+    if let Some(event_sink) = event_sink {
+        event_sink.watcher_event(event.clone());
     }
     if let Some(event_logger) = event_logger {
         let _ = event_logger.append_event(&event);
@@ -2256,6 +2290,32 @@ fn utf16_units_to_char_index(utf16_slice: &[u16], utf16_units: usize) -> Option<
     Some(prefix.chars().count())
 }
 
+fn utf16_len_of_char_prefix(text: &str, char_count: usize) -> usize {
+    text.chars().take(char_count).map(char::len_utf16).sum()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+static SELF_PROCESS_NAME: OnceLock<String> = OnceLock::new();
+
+fn self_process_name() -> &'static str {
+    SELF_PROCESS_NAME.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "smart-shift.exe".to_string())
+    })
+}
+
+fn is_self_process(process_name: &str) -> bool {
+    process_name.eq_ignore_ascii_case(self_process_name())
+}
+
 fn is_supported_edit_class(class_name: &str) -> bool {
     matches!(
         class_name,
@@ -2387,10 +2447,11 @@ mod tests {
     use super::{
         app_adapter_for_context, extract_line_from_document, ime_conversion_status_for_mode,
         ime_open_status_for_mode, input_mode_from_conversion_status, input_mode_from_open_status,
-        looks_like_ime_composition, maybe_switch_watcher_mode, normalize_uia_text_for_adapter,
-        resolve_ime_target_hwnd, utf16_units_to_char_index, AppAdapter, ForegroundSnapshot,
-        TextReadAttempt, TextSnapshot, TrayRuntimeControl, WatcherSwitchOutcome, Wparam,
-        IME_CMODE_NATIVE, WM_LBUTTONUP, WM_RBUTTONUP,
+        is_self_process, logical_line_at_char_offset, looks_like_ime_composition,
+        maybe_switch_watcher_mode, normalize_uia_text_for_adapter, resolve_ime_target_hwnd,
+        self_process_name, truncate_chars, utf16_len_of_char_prefix, utf16_units_to_char_index,
+        AppAdapter, ForegroundSnapshot, TextReadAttempt, TextSnapshot, TrayRuntimeControl,
+        WatcherSwitchOutcome, Wparam, IME_CMODE_NATIVE, WM_LBUTTONUP, WM_RBUTTONUP,
     };
     use crate::ime::InputMode;
     use std::ptr::null_mut;
@@ -2493,6 +2554,59 @@ mod tests {
         assert_eq!(utf16_units_to_char_index(&data, 1), Some(1));
         assert_eq!(utf16_units_to_char_index(&data, 2), Some(2));
         assert_eq!(utf16_units_to_char_index(&data, 4), Some(3));
+    }
+
+    #[test]
+    fn utf16_prefix_handles_cjk_and_surrogates() {
+        let text = "今天a🙂";
+        assert_eq!(utf16_len_of_char_prefix(text, 0), 0);
+        assert_eq!(utf16_len_of_char_prefix(text, 2), 2);
+        assert_eq!(utf16_len_of_char_prefix(text, 3), 3);
+        assert_eq!(utf16_len_of_char_prefix(text, 4), 5);
+        assert_eq!(utf16_len_of_char_prefix(text, 99), 5);
+    }
+
+    #[test]
+    fn truncate_chars_handles_cjk_boundaries() {
+        assert_eq!(truncate_chars("今天abc", 2), "今天");
+        assert_eq!(truncate_chars("abc", 10), "abc");
+    }
+
+    #[test]
+    fn logical_line_extraction_handles_cjk_cursor_offsets() {
+        let text = "这一行同时包含中文 and English，光标落在不同位置时结果应该随之变化。\nSecond line";
+        let line_text = "这一行同时包含中文 and English，光标落在不同位置时结果应该随之变化。";
+
+        let (line, cursor, cursor_utf16) =
+            logical_line_at_char_offset(text, 10).expect("first logical line");
+        assert_eq!(line, line_text);
+        assert_eq!(cursor, 10);
+        assert_eq!(cursor_utf16, 10);
+
+        let second_line_start = text.chars().position(|ch| ch == 'S').expect("second line");
+        let (line, cursor, cursor_utf16) =
+            logical_line_at_char_offset(text, second_line_start).expect("second logical line");
+        assert_eq!(line, "Second line");
+        assert_eq!(cursor, 0);
+        assert_eq!(cursor_utf16, 0);
+    }
+
+    #[test]
+    fn detects_current_process_name() {
+        let name = self_process_name();
+        assert!(is_self_process(name));
+        assert!(is_self_process(&name.to_uppercase()));
+        assert!(!is_self_process("notepad.exe"));
+    }
+
+    #[test]
+    fn self_process_text_snapshot_skips_text_extraction() {
+        let snapshot =
+            super::capture_text_snapshot(null_mut(), "Edit", self_process_name(), "Smart Shift");
+
+        assert_eq!(snapshot.source, "unsupported");
+        assert_eq!(snapshot.attempts.len(), 1);
+        assert_eq!(snapshot.attempts[0].source, "self_process");
     }
 
     #[test]

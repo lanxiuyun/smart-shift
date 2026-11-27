@@ -1,21 +1,99 @@
+# CLAUDE.md
+
+Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
+
+**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
+
+## 1. Think Before Coding
+
+**Don't assume. Don't hide confusion. Surface tradeoffs.**
+
+Before implementing:
+- State your assumptions explicitly. If uncertain, ask.
+- If multiple interpretations exist, present them - don't pick silently.
+- If a simpler approach exists, say so. Push back when warranted.
+- If something is unclear, stop. Name what's confusing. Ask.
+
+## 2. Simplicity First
+
+**Minimum code that solves the problem. Nothing speculative.**
+
+- No features beyond what was asked.
+- No abstractions for single-use code.
+- No "flexibility" or "configurability" that wasn't requested.
+- No error handling for impossible scenarios.
+- If you write 200 lines and it could be 50, rewrite it.
+
+Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
+
+## 3. Surgical Changes
+
+**Touch only what you must. Clean up only your own mess.**
+
+When editing existing code:
+- Don't "improve" adjacent code, comments, or formatting.
+- Don't refactor things that aren't broken.
+- Match existing style, even if you'd do it differently.
+- If you notice unrelated dead code, mention it - don't delete it.
+
+When your changes create orphans:
+- Remove imports/variables/functions that YOUR changes made unused.
+- Don't remove pre-existing dead code unless asked.
+
+The test: Every changed line should trace directly to the user's request.
+
+## 4. Goal-Driven Execution
+
+**Define success criteria. Loop until verified.**
+
+Transform tasks into verifiable goals:
+- "Add validation" → "Write tests for invalid inputs, then make them pass"
+- "Fix the bug" → "Write a test that reproduces it, then make it pass"
+- "Refactor X" → "Ensure tests pass before and after"
+
+For multi-step tasks, state a brief plan:
+```
+1. [Step] → verify: [check]
+2. [Step] → verify: [check]
+3. [Step] → verify: [check]
+```
+
+Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+---
+
+**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+
+## 5. File edits: built-in patch only
+
+**Never edit source files with Python, sed, PowerShell, `Set-Content`, redirection, or other scripted text replacement.**
+
+- Always use the built-in `apply_patch` / `virtual_apply_patch` tool to add, update, or delete files.
+- If the patch tool fails, fix the patch format or path and retry. Do not fall back to scripts.
+- Shell is for reading, listing, building, testing, and running commands - not for rewriting code.
+
+User preference (2026-09-21): 改代码必须用内置补丁工具，禁止用 Python 做文本替换。
+
+--- project-doc ---
+
 # AGENTS.md
 
 ## Project Overview
 
-`smart-shift` is a **Windows-first input method editor (IME) auto-switching tool** built with Tauri v2 + Vue 3. It watches the active text input location, classifies the current cursor context as Chinese or English, and automatically switches the IME mode when the cursor moves to a context that needs a different mode.
+`smart-shift` is a **Windows-first input method editor (IME) auto-switching tool** built as a native Rust desktop application with **eframe/egui**. It watches the active text input location, classifies the current cursor context as Chinese or English, and automatically switches the IME mode when the cursor moves to a context that needs a different mode.
 
-The project has completed its migration from a standalone CLI (`command/`) to a full Tauri desktop application. All core logic now lives inside `src-tauri/src/` and is active at runtime.
+The former Tauri + Vue shell has been removed. All UI, tray handling, configuration, and core logic now live in `src-tauri/` as one Rust application. The directory name is kept only for path compatibility; it is no longer a Tauri project.
 
 **Core experience**:
 - Cursor moves to a Chinese paragraph → auto-switch to Chinese IME
 - Cursor moves to an English paragraph → auto-switch to English IME
 - **Never triggers while typing**; only on cursor movement, focus change, or mouse click
 - **Never triggers during IME composition** (pinyin input, etc.)
-- Runs persistently in the system tray after launch
+- Starts hidden in the system tray; the egui window is a status/log/configuration panel
 
 **Target users**: Programmers, writers, and anyone who frequently switches between Chinese and English/code input.
 
-**Distribution**: Packaged Windows desktop app (`.msi`/`.exe`).
+**Distribution**: A Windows executable built with `cargo build --release`. Installer packaging is not currently configured.
 
 ---
 
@@ -23,22 +101,29 @@ The project has completed its migration from a standalone CLI (`command/`) to a 
 
 | Decision | Conclusion |
 |----------|------------|
-| `command/` fate | **Abandoned**. All functionality migrated into the Tauri app; no separate CLI maintained |
-| Frontend role | **Hybrid resident mode**. Starts to tray; main window serves as status/log/configuration panel |
+| `command/` fate | **Abandoned**. All functionality is in the desktop app; no separate CLI maintained |
+| Desktop UI | **Native egui via eframe 0.37**. No webview, Vue, Vite, or Tauri |
+| Tray | **`tray-icon` 0.27 + muda menu**. Runs on the eframe/winit main thread |
+| Frontend role | **Hybrid resident mode**. Starts hidden; window serves as status/log/configuration panel |
 | Release scope | **Public release**. Needs compatibility, onboarding, installer, docs |
 | Weak-signal strategy | **Blank lines default to Chinese**. Classifier defaults to Chinese until an explicit English signal appears |
 | Monaco editor strategy | **VS Code extension + Named Pipe**. UIA TextPattern is broken for Monaco; extension provides reliable text extraction |
+| Configuration | **JSON file** at `%LOCALAPPDATA%\smart-shift\config.json`; imports the old Tauri config once when present |
+
+Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as a thin cargo-script wrapper; it must not add frontend dependencies. The only real Node project is `vscode-extension/`.
 
 ---
 
 ## Technology Stack
 
-- **Frontend**: Vue 3.5+, TypeScript ~5.6, Vite 6
-- **Desktop framework**: Tauri v2 (Rust edition 2021)
-- **Core engine**: Rust, Win32 FFI, Windows UI Automation
+- **UI**: eframe 0.37 / egui 0.37 (wgpu renderer, system font fallback for CJK)
+- **Tray**: tray-icon 0.27 (muda menus)
+- **Windows resources**: winresource (exe icon and file metadata)
+- **Core engine**: Rust 2021, Win32 FFI, Windows UI Automation
 - **VS Code extension**: TypeScript, Named Pipe IPC
-- **Package manager**: pnpm
-- **Platform**: Windows only (relies heavily on Win32 APIs)
+- **Windows bindings**: `windows` 0.62 (must stay aligned with wgpu's Windows version)
+- **Root scripts**: pnpm (command wrappers only, no dependencies)
+- **Platform**: Windows only
 
 ---
 
@@ -46,70 +131,62 @@ The project has completed its migration from a standalone CLI (`command/`) to a 
 
 ```
 .
-├── src/                    # Frontend Vue application
-│   ├── App.vue             # Main control panel (status, logs, test tool)
-│   ├── main.ts             # Vue app entry point
-│   ├── vite-env.d.ts       # Vite client types
-│   └── assets/             # Static assets
-├── src-tauri/              # Tauri Rust backend
+├── src-tauri/                    # Rust desktop application (legacy directory name)
 │   ├── src/
-│   │   ├── lib.rs          # Tauri commands, tray setup, watcher thread spawn
-│   │   ├── main.rs         # Entry point (GUI subsystem on Windows release)
-│   │   ├── classifier.rs   # Chinese/English classification logic
-│   │   ├── context.rs      # Line/cursor context helpers
-│   │   ├── ime.rs          # InputMode enum (Chinese/English)
+│   │   ├── main.rs               # Entry point (GUI subsystem on Windows release)
+│   │   ├── lib.rs                # Startup, SharedState, watcher thread, event sink
+│   │   ├── ui.rs                 # eframe App, egui panel, tray menu, viewport commands
+│   │   ├── acceptance.rs         # Algorithm acceptance page and sample editors
+│   │   ├── events.rs             # WatcherEventSink trait (UI/engine boundary)
+│   │   ├── config.rs             # AppConfig + JSON persistence + legacy migration
+│   │   ├── i18n.rs               # Chinese/English UI strings
+│   │   ├── classifier.rs         # Chinese/English classification logic
+│   │   ├── context.rs            # Line/cursor context helpers
+│   │   ├── ime.rs                # InputMode enum (Chinese/English)
+│   │   ├── diagnostics.rs        # Startup IME/UIA checks
+│   │   ├── logger.rs             # JSONL event log + error log + retention
 │   │   └── platform/
-│   │       ├── mod.rs      # Platform module root
-│   │       └── windows.rs  # Win32 watcher, IME control, UIA/Win32 text extraction, WatcherEvent
-│   ├── Cargo.toml          # Tauri app crate (name: smart-shift, edition 2021)
-│   │                       # Dependencies: tauri (with tray-icon), windows 0.61.3, log
-│   ├── tauri.conf.json     # Tauri configuration (identifier: com.lanxiuyun.smart-shift)
-│   ├── build.rs            # tauri_build::build()
-│   └── capabilities/       # Permission scopes
-├── vscode-extension/       # VS Code extension for Monaco editor text extraction
-│   ├── src/
-│   │   └── extension.ts    # Named Pipe server, editor content exposure
-│   ├── package.json        # Extension metadata
-│   ├── tsconfig.json       # TypeScript configuration
-│   └── README.md           # Extension documentation
-├── command/                # (LEGACY) Old standalone CLI — to be removed
-│   └── ...
-├── package.json            # Frontend dependencies and scripts
-├── vite.config.ts          # Vite config (port 1420, Tauri-tailored HMR)
-├── tsconfig.json           # TypeScript strict config
-├── DevelopmentPlan.md      # Product feature roadmap
-└── index.html              # Vite entry HTML
+│   │       ├── mod.rs
+│   │       └── windows.rs        # Win32 watcher, IME control, UIA/Win32 extraction
+│   ├── icons/                    # Window/tray icons (embedded at compile time)
+│   ├── build.rs                  # Embeds the Windows icon and version metadata
+│   ├── Cargo.toml
+│   └── Cargo.lock
+├── vscode-extension/             # VS Code/Cursor extension for Monaco text extraction
+├── command/                      # (LEGACY) Old standalone CLI — not part of the build
+├── docs/
+│   └── watcher-behavior.md
+├── package.json                  # pnpm scripts wrapping cargo commands
+├── DevelopmentPlan.md
+└── README.md
 ```
 
 ---
 
 ## Build and Development Commands
 
-### Full Tauri Application (root directory)
+All application commands run from `src-tauri/`.
+
+From the repository root, the same commands are available through pnpm:
 
 ```bash
-# Install dependencies
-pnpm install
-
-# Frontend dev server only (port 1420)
-pnpm dev
-
-# Full Tauri dev mode (frontend + Rust backend, opens app window)
-pnpm tauri dev
-
-# Production frontend build
-pnpm build
-
-# Full Tauri production build
-pnpm tauri build
+pnpm dev      # cargo run --manifest-path src-tauri/Cargo.toml -- --show
+pnpm build    # cargo build --release --manifest-path src-tauri/Cargo.toml
+pnpm test     # cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-### Rust Backend Only (`src-tauri/` directory)
+No `pnpm install` is required for these root scripts.
 
 ```bash
 cd src-tauri
 
-# Type-check / lint
+# Run hidden in the system tray (normal behavior)
+cargo run
+
+# Run and open the control panel immediately (development)
+cargo run -- --show
+
+# Type-check
 cargo check
 
 # Run unit tests
@@ -119,18 +196,14 @@ cargo test
 cargo build --release
 ```
 
+Release executable: `src-tauri/target/release/smart-shift.exe`.
+
 ### VS Code Extension (`vscode-extension/` directory)
 
 ```bash
 cd vscode-extension
-
-# Install dependencies
 npm install
-
-# Compile TypeScript
 npm run compile
-
-# Package as .vsix
 npx vsce package --allow-missing-repository --allow-star-activation
 
 # Install to Cursor (Windows)
@@ -139,83 +212,73 @@ npx vsce package --allow-missing-repository --allow-star-activation
 
 **Agent workflow**: After every change to `vscode-extension/src/extension.ts`, the agent must:
 1. Run `cd vscode-extension && npm run compile && npx vsce package --allow-missing-repository --allow-star-activation`
-2. Immediately install the newly built `.vsix` to Cursor using the command above.
-3. Prompt the user to reload the window (`Developer: Reload Window`) to activate the new version.
+2. Install the new `.vsix` to Cursor.
+3. Ask the user to reload the window (`Developer: Reload Window`).
 
-The extension provides a **Webview Monitor Panel** (`Smart Shift Monitor`) for real-time debugging of cursor position, events, and Named Pipe communication. If the panel shows a Service Worker error, ensure the HTML includes `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';">`.
+The extension provides a **Webview Monitor Panel** (`Smart Shift Monitor`). If it shows a Service Worker error, ensure the HTML includes `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';">`.
 
 ---
 
 ## Code Style Guidelines
 
-### Rust (`src-tauri/`)
+### Rust
 
-- **Edition**: Rust 2021
-- Naming: Standard Rust conventions (`PascalCase` for types/enums, `snake_case` for functions/variables).
-- Error handling: Uses `Result` with `String` errors for platform code; custom error enums where appropriate.
-- Platform code: Heavy use of `unsafe` for Win32 FFI, wrapped in safe abstractions where possible.
-- Custom type aliases are used in Win32 code for clarity (`HWND`, `Dword`, `Bool`, etc.).
-- UTF-16 wide-string helpers exist for Win32 API interop.
+- Edition 2021; standard naming (`PascalCase` types, `snake_case` functions/variables).
+- Platform code uses `unsafe` Win32 FFI, wrapped in safe abstractions where practical.
+- Use `Result<_, String>` for UI/platform boundary errors.
+- Keep the engine independent of egui where possible; `ui.rs` is the only UI-aware module.
+- Do not add dependencies without a concrete need. Keep `windows` at 0.62 while eframe/wgpu 0.37 is in use.
 
-### Vue / TypeScript (frontend)
+### egui
 
-- **Vue 3 Composition API** with `<script setup lang="ts">`.
-- Strict TypeScript with `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`.
-- ESM modules (`"type": "module"` in `package.json`).
+- eframe 0.37 uses `App::logic(ctx, frame)` and `App::ui(ui, frame)`; there is no `App::update`.
+- `logic` runs while the window is hidden and must not paint. Use it for tray menu polling, viewport commands, and periodic state refresh.
+- `ui` receives the root `Ui`; wrap content in `egui::CentralPanel::default().show(ui, ...)`.
+- Request repaints explicitly while hidden (`request_repaint_after`) so tray events are processed.
 
 ---
 
 ## Testing Instructions
 
-### Rust (`src-tauri/`)
-
-The project uses standard `cargo test` with extensive inline `#[cfg(test)]` modules.
+The project uses standard `cargo test` with inline `#[cfg(test)]` modules. There is no frontend test framework.
 
 Tests exist in:
-- `src-tauri/src/classifier.rs` — classification logic tests (CJK detection, neighbor bias, fallback)
-- `src-tauri/src/platform/windows.rs` — 60+ tests covering:
-  - Snapshot transition classification (emit/ignore/suppress)
-  - App adapter selection (Chromium/Electron)
-  - Ghost character stripping
-  - UTF-16/char index conversion
-  - IME mode mapping and target HWND resolution
-  - Watcher switch logic
-  - Tray runtime control and Win32 message parsing
-  - VS Code extension Named Pipe client
-  - IME composition detection
-  - Typing detection and suppression
+- `src-tauri/src/classifier.rs` — CJK detection, neighbor bias, fallback
+- `src-tauri/src/platform/windows.rs` — 70+ tests covering snapshot transitions, adapter selection, ghost-character stripping, UTF-16 conversion, IME mapping, watcher switch logic, tray control, Named Pipe protocol, composition detection, and typing suppression
+- `src-tauri/src/logger.rs` — JSONL logging and tail reads
+- `src-tauri/src/acceptance.rs` — line/cursor mapping for the acceptance page
 
 Run all tests:
+
 ```bash
 cd src-tauri && cargo test
 ```
 
-### Frontend
-
-**No test framework is currently configured**. There is no Vitest, Jest, or Playwright setup.
+Or from the repository root: `pnpm test`.
 
 ---
 
 ## Architecture and Module Divisions
 
-### Three-Layer Design
+### Four Layers
 
-1. **Rule layer** (`classifier.rs` + `context.rs`): Pure logic, platform-agnostic. Takes a `LineContext` and returns a `Decision` (Chinese/English + reason).
-2. **Platform layer** (`platform/windows.rs`): All Win32 API interaction, I/O, text extraction, IME control, and watcher event emission.
-3. **Integration layer** (`lib.rs`): Tauri `Builder` setup, tray configuration, watcher thread spawn, Tauri Commands, and `AppHandle` event emission bridge.
+1. **Rule layer** (`classifier.rs` + `context.rs`): pure logic, platform-agnostic.
+2. **Platform layer** (`platform/windows.rs`): Win32/UIA interaction, IME control, text extraction, watcher loop.
+3. **Integration layer** (`lib.rs`): startup, single-instance mutex, config load, watcher thread with panic guard, `SharedState`, `WatcherEventSink` implementation.
+4. **UI layer** (`ui.rs`): eframe app, tray menu, egui panel, close-to-tray behavior.
+
+`events.rs` contains only the `WatcherEventSink` trait. The watcher emits through this trait; `lib.rs` pushes events into `SharedState` and requests an egui repaint. The engine never imports egui or tray types.
 
 ### Text Snapshot Sources (Priority Order)
 
-The foreground watcher tries multiple text extraction strategies in order:
-
-1. **`vscode_extension`**: VS Code extension via Named Pipe (`\\.\pipe\smart-shift-vscode`). Highest priority for Monaco editors (VS Code, Cursor, Obsidian). Returns line text, cursor position, and IME composition state.
+1. **`vscode_extension`**: VS Code extension via Named Pipe (`\\.\pipe\smart-shift-vscode`). Highest priority for Monaco editors (VS Code, Cursor, Obsidian).
 2. **`win32_edit`**: Win32 Edit/RichEdit controls via `EM_*` messages.
-3. **`app_adapter`**: Chromium/Electron adapter (`Chrome_WidgetWin_1` for VS Code, Cursor, Obsidian) with ghost-character cleanup. **Known issue**: UIA TextPattern returns single characters for Monaco editors.
+3. **`app_adapter`**: Chromium/Electron adapter with ghost-character cleanup.
 4. **`uia_text_pattern`**: Windows UI Automation `TextPattern` fallback.
 
 ### IME Composition Detection
 
-The watcher uses `ImmGetCompositionStringW` with `GCS_COMPSTR` to detect if the user is actively composing (e.g., typing pinyin). When composition is detected, the watcher skips IME switching to avoid interrupting the input flow.
+The watcher uses `ImmGetCompositionStringW` with `GCS_COMPSTR`. When composition is detected, IME switching is skipped to avoid interrupting pinyin/Japanese input.
 
 ### IME Switch Path (fallback chain)
 
@@ -225,7 +288,7 @@ The watcher uses `ImmGetCompositionStringW` with `GCS_COMPSTR` to detect if the 
 4. Default IME window open status (`IMC_GETOPENSTATUS` / `IMC_SETOPENSTATUS`)
 5. Verification readback after each write
 
-### Event Flow (watcher → frontend)
+### Event Flow
 
 ```
 ForegroundWatcher::run_until_controlled
@@ -233,10 +296,12 @@ ForegroundWatcher::run_until_controlled
         └── is_ime_composing? → skip if true
               └── classify_snapshot_transition_with_state
                     └── looks_like_typing? → suppress if true
-                          └── looks_like_ime_composition? → suppress if true
-                                └── classify_snapshot / should_preserve_current_mode / maybe_switch_watcher_mode
-                                      └── AppHandle::emit("watcher-event", WatcherEvent)
-                                            └── Vue frontend: listen("watcher-event", handler)
+                          └── classify_snapshot / should_preserve_current_mode / maybe_switch_watcher_mode
+                                └── emit_watcher_event
+                                      ├── WatcherEventSink::watcher_event
+                                      │     └── SharedState feed + egui Context::request_repaint
+                                      └── EventLogger::append_event
+                                            └── SmartShiftApp::ui renders the live log
 ```
 
 ---
@@ -264,26 +329,25 @@ The watcher polls on an interval and must **only emit on cursor/focus relocation
 - IME commit that changes document length without a line relocation
 - Manual IME mode toggle by itself (e.g., pressing `Shift`)
 - **IME composition** (pinyin input, Japanese IME, etc.)
+- **The Smart Shift process itself** (the acceptance page must not feed back into the watcher)
 
 ### Weak Signal Protection
 
-Blank lines or placeholder-only UIA lines may classify with `reason=default_chinese`. The watcher treats weak-signal blank/placeholder lines as **preserve-current-mode** territory and skips auto-switching to avoid unwanted toggles.
+Blank lines or placeholder-only UIA lines may classify with `reason=default_chinese`. The watcher treats weak-signal blank/placeholder lines as **preserve-current-mode** territory and skips auto-switching.
 
 ### UIA Line Semantics
 
-For UIA `TextPattern`, `line_index` and cursor offsets follow `TextUnit_Line`, not raw newline characters. This is critical for Electron/Chromium editors (Obsidian, VS Code) where rendered Markdown lines differ from source newlines.
+For UIA `TextPattern`, `line_index` and cursor offsets follow `TextUnit_Line`, not raw newline characters. This matters for Electron/Chromium editors where rendered Markdown lines differ from source newlines.
 
 ### App Adapter Selection
 
-Chromium/Electron adapters are selected by **control class plus process name** (not class alone), to avoid matching every browser window.
+Chromium/Electron adapters are selected by **control class plus process name**, not class alone.
 
 ### VS Code Extension Protocol
 
-The VS Code extension communicates via Named Pipe (`\\.\pipe\smart-shift-vscode`):
+Named Pipe: `\\.\pipe\smart-shift-vscode`
 
-**Requests:**
-- `GET_LINE` — Get current line information
-- `PING` — Health check
+**Requests:** `GET_LINE`, `PING`
 
 **Responses:**
 ```json
@@ -298,34 +362,56 @@ The VS Code extension communicates via Named Pipe (`\\.\pipe\smart-shift-vscode`
 
 ---
 
-## Tauri Commands
+## UI Behavior
 
-| Command | Arguments | Returns | Description |
-|---------|-----------|---------|-------------|
-| `get_watcher_status` | — | `{ paused: boolean }` | Whether the watcher is paused |
-| `toggle_watcher_pause` | — | `boolean` | Toggles pause state, returns new `paused` value |
-| `test_classify` | `line: string`, `cursor: number` | `{ line, cursor, target_mode, reason }` | One-shot classification test |
-| `get_current_ime_mode` | — | `string` | Current IME mode (`chinese` or `english`) |
+- **Startup**: hidden in the tray by default. `cargo run -- --show` opens the panel immediately for development.
+- **Tray menu**: `Open`, `Pause / Resume`, `Quit`.
+- **Close button**: hides the window while the tray exists; exits if tray creation failed.
+- **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
+- **Panel tabs**: Runtime, Config, Acceptance, Logs. `--show` opens on Acceptance; opening from the tray starts on Runtime.
+- **Acceptance page**: three editable mixed Chinese/English samples. Moving or clicking the cursor updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
+- **Runtime refresh**: current IME mode is sampled once per second only while the window is visible.
+- **Configuration**: saved to JSON immediately on Save/Reset. Debug toggling also persists. Poll interval changes take effect after restart.
+- **Language**: Chinese is the default. The header switch updates the panel and tray menu immediately and persists in config.
+
+**Config format** (`%LOCALAPPDATA%\smart-shift\config.json`):
+```json
+{
+  "poll_interval_ms": 250,
+  "debug_mode": false,
+  "auto_start": true,
+  "blacklist": [],
+  "whitelist_mode": false,
+  "language": "zh"
+}
+```
+
+Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri store format, key `app_config`) once when the new file does not exist.
 
 ---
 
 ## Security Considerations
 
-- `src-tauri/tauri.conf.json` sets `csp: null`. Content Security Policy is currently disabled.
-- The Tauri app identifier is `com.lanxiuyun.smart-shift`.
-- The core engine uses `unsafe` Win32 FFI extensively; correctness depends on proper COM initialization (`CoInitializeEx`) and HWND lifetime management.
-- Single-instance protection uses a named Windows mutex (`smart-shift-tauri`).
+- The engine uses extensive `unsafe` Win32 FFI; correctness depends on COM initialization and HWND lifetime management.
+- Single-instance protection uses the named mutex `smart-shift-tauri`, intentionally kept so an installed Tauri build and this build cannot run simultaneously.
+- There is no webview or CSP anymore; do not add remote content loading to the native panel.
+- The app reads foreground window text and IME state. Keep network access out of the core loop.
 
 ---
 
 ## Important Notes for Agents
 
-- **The core engine is now fully integrated**. `src-tauri/src/platform/windows.rs` contains all Win32 watcher logic and is active at runtime. The old `command/` directory is legacy and will be removed.
+- **Do not reintroduce Tauri or Vue.** The UI is native egui.
+- `src-tauri/` is a legacy folder name, not an indication that Tauri remains.
+- The root `package.json` is only a pnpm-to-cargo wrapper; do not add frontend dependencies to it.
 - When modifying watcher behavior, **add or update unit tests** in `src-tauri/src/platform/windows.rs`.
-- Be careful when changing UIA behavior; UIA lines, visible wrapped lines, Markdown-rendered lines, and raw newline-delimited lines are not always the same thing.
-- Microsoft Pinyin compatibility requires the conversion-mode path (`IME_CMODE_NATIVE`) rather than only IMM open status.
-- The project uses `cargo` for Rust and `pnpm` for Node. Do not mix package managers.
-- The `tray-icon` Tauri feature is required for system tray support; do not remove it from `Cargo.toml`.
-- `WatcherEvent` is emitted on every watcher trigger; when adding new fields, update both the Rust struct and the Vue listener.
-- **VS Code extension** is required for Monaco editor support. The extension must be installed separately by the user.
-- **IME composition detection** uses `ImmGetCompositionStringW` with `GCS_COMPSTR`. This is the most reliable way to detect if the user is actively typing in an IME.
+- Be careful with UIA lines, wrapped visible lines, and raw newline-delimited lines; they are not interchangeable.
+- Microsoft Pinyin compatibility requires the conversion-mode path (`IME_CMODE_NATIVE`), not only IMM open status.
+- Never slice a `&str` by a character count. Convert character offsets to UTF-16 with `utf16_len_of_char_prefix` (or use `char_indices`) before taking lengths; CJK text makes byte and character offsets diverge.
+- `WatcherEvent` is emitted on every watcher trigger; when adding fields, update the logger (`logger.rs`) and the egui renderer (`ui.rs`).
+- Keep the `windows` crate at 0.62 while wgpu 0.37 is in use; a 0.61 pin breaks `gpu-allocator`/`wgpu-hal` type compatibility.
+- `build.rs` embeds `icons/icon.ico` and version metadata with winresource. Keep `icon.ico`, `32x32.png`, and `128x128.png` in sync when changing the app icon.
+- `tray-icon` must be created on the thread running the event loop; `SmartShiftApp::new` is the correct place.
+- eframe 0.37 starts hidden viewports without a full UI pass. Use `ViewportCommand::Visible(true)` (and `Focus`) from `logic` when showing the panel.
+- The VS Code extension must be installed separately for Monaco editor support.
+- IME composition detection uses `ImmGetCompositionStringW` with `GCS_COMPSTR`.
