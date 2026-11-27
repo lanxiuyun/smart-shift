@@ -563,15 +563,20 @@ fn classify_snapshot_transition(
     // GetGUIThreadInfo lags behind IME composition updates; treating that
     // catch-up as a cursor move re-classified live pinyin and switched to English.
     if cursor_changed {
-        // Safety net: if the caret sits next to an active pinyin composition,
-        // suppress switching even when only the cursor moved (e.g. Microsoft
-        // Pinyin keeps the caret inside the composition and Left/Right moves it).
-        // RichEdit exposes the composition in its text buffer, but a committed
-        // mixed line looks identical there; recency separates freshly typed
-        // pinyin from parked committed text.
-        if looks_like_active_pinyin_composition(current_text)
-            && (current_text.source != "win32_edit" || recent_text_edit)
-        {
+        // Safety net: if the caret touches an active pinyin composition, suppress
+        // switching even when only the cursor moved (e.g. Microsoft Pinyin keeps
+        // the caret inside the composition and Left/Right moves it). RichEdit
+        // exposes the composition in its text buffer; recency separates freshly
+        // typed pinyin from parked committed text, so CJK adjacency is not
+        // required there (a composition can start next to digits, e.g. "z'z123").
+        let pinyin_composition = if current_text.source == "win32_edit" {
+            recent_text_edit
+                && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
+                    .is_some()
+        } else {
+            looks_like_active_pinyin_composition(current_text)
+        };
+        if pinyin_composition {
             return SnapshotTransition::Ignore;
         }
 
@@ -886,13 +891,10 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// Detect if the text around the caret looks like an active pinyin composition
-/// block (lowercase ASCII surrounded by CJK characters).
-/// This is used as a fallback when the VS Code extension reports composing=false
-/// but the line text clearly still contains unfinished pinyin.
-fn looks_like_active_pinyin_composition(snapshot: &TextSnapshot) -> bool {
-    let chars: Vec<char> = snapshot.line_text.chars().collect();
-    let cursor = snapshot.line_cursor_chars.min(chars.len());
+/// Character span of the lowercase ASCII / apostrophe run touching the caret.
+fn pinyin_run_at_caret(line_text: &str, cursor_chars: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = line_text.chars().collect();
+    let cursor = cursor_chars.min(chars.len());
 
     let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
 
@@ -906,9 +908,24 @@ fn looks_like_active_pinyin_composition(snapshot: &TextSnapshot) -> bool {
     }
 
     if start == end {
-        return false;
+        None
+    } else {
+        Some((start, end))
     }
+}
 
+/// Detect if the text around the caret looks like an active pinyin composition
+/// block (lowercase ASCII surrounded by CJK characters).
+/// This is used as a fallback when the VS Code extension reports composing=false
+/// but the line text clearly still contains unfinished pinyin.
+fn looks_like_active_pinyin_composition(snapshot: &TextSnapshot) -> bool {
+    let Some((start, end)) =
+        pinyin_run_at_caret(&snapshot.line_text, snapshot.line_cursor_chars)
+    else {
+        return false;
+    };
+
+    let chars: Vec<char> = snapshot.line_text.chars().collect();
     (start > 0 && is_cjk(chars[start - 1])) || (end < chars.len() && is_cjk(chars[end]))
 }
 
@@ -3774,6 +3791,55 @@ mod tests {
         current.text_snapshot.selection_end_utf16 = 21;
         current.text_snapshot.line_cursor_utf16 = 21;
         current.text_snapshot.line_cursor_chars = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn ignores_caret_move_inside_fresh_pinyin_next_to_digits() {
+        // Pinyin composed at the start of "123 数字开头 mixed content": the run is
+        // not CJK-adjacent, so only the recent-edit signal identifies live pinyin.
+        let mut previous = snapshot("z'z123 数字开头 mixed content");
+        previous.text_snapshot.document_len_utf16 = 648;
+        previous.text_snapshot.line_index = 8;
+        previous.text_snapshot.selection_start_utf16 = 306;
+        previous.text_snapshot.selection_end_utf16 = 306;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 305;
+        current.text_snapshot.selection_end_utf16 = 305;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn emits_caret_move_inside_parked_pinyin_next_to_digits() {
+        // The same position without a recent edit is parked text and must emit.
+        let mut previous = snapshot("z'z123 数字开头 mixed content");
+        previous.text_snapshot.document_len_utf16 = 648;
+        previous.text_snapshot.line_index = 8;
+        previous.text_snapshot.selection_start_utf16 = 306;
+        previous.text_snapshot.selection_end_utf16 = 306;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 305;
+        current.text_snapshot.selection_end_utf16 = 305;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
             super::classify_snapshot_transition(Some(&previous), &current, false, false),

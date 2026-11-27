@@ -342,3 +342,58 @@ cd src-tauri && cargo test
 
 排查用的临时逐轮 trace（`trace.on`/`trace.log`）已移除。
 
+---
+
+## Bug 7：行首拼音紧邻数字时误切英文（组合串不贴汉字）
+
+**日期**：2026-11-27
+
+### 现象
+
+在记事本的一行 `123 数字开头 mixed content` 的行首输入拼音 `z'z`，组合中
+输入法被切成英文，`z'z` 直接上屏。与 Bug 6 同类，但组合串**右侧是数字**，
+不是汉字。
+
+日志特征：
+
+```
+Line     "123 数字开头 mixed content"      cursor_chars=0  line=8
+Switch   skipped  reason=no_nearby_signal  (中文保持)
+
+Line     "z'z123 数字开头 mixed content"   cursor_chars=0  line=8
+IME      current=chinese  target=english  reason=neighbor_english_bias
+Switch   applied  reason=mode_changed  after=english
+```
+
+### 根因
+
+- 拼音组合 `z'z` 插入行首，微软拼音把光标报在组合起点（`cursor_chars=0`），
+  组合内部的光标/选区变化在相同行文本下触发 `Emit`。
+- Bug 6 的 3 秒编辑近邻信号已经生效，但兜底函数
+  `looks_like_active_pinyin_composition` 还要求拼音块**左右紧邻汉字**；
+  这里右侧是 `1`（数字，中性字符），判定为 false，于是走到分类器，
+  按光标右侧的 `z` 判定英文并切换。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs`：
+
+- 抽出 `pinyin_run_at_caret(line_text, cursor_chars)`，返回光标紧贴的
+  小写 ASCII / 撇号块范围。
+- `win32_edit` 来源在 `recent_text_edit` 为 true 时，只要光标紧贴拼音块
+  就按活组合处理，**不再要求左右贴汉字**（组合可以紧邻数字、标点）。
+  其他来源行为不变。
+- 回归测试：
+  - `ignores_caret_move_inside_fresh_pinyin_next_to_digits`
+  - `emits_caret_move_inside_parked_pinyin_next_to_digits`
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+127 项测试全部通过。行首/数字旁的拼音输入不再误切；放置已久（超过 3 秒）
+的文本光标移动仍会正常触发分类。
+
+
