@@ -221,7 +221,7 @@ impl ForegroundWatcher {
         let mut last_snapshot: Option<ForegroundSnapshot> = None;
         let mut last_error: Option<String> = None;
         let mut suppressed_text_edit = false;
-        let mut last_pinyin_edit_at: Option<Instant> = None;
+        let mut last_pinyin_edit: Option<(Instant, (usize, usize))> = None;
         let mut was_paused = false;
 
         while !control.stop_requested() {
@@ -235,7 +235,7 @@ impl ForegroundWatcher {
                 last_snapshot = None;
                 last_error = None;
                 suppressed_text_edit = false;
-                last_pinyin_edit_at = None;
+                last_pinyin_edit = None;
                 was_paused = false;
             }
 
@@ -275,17 +275,31 @@ impl ForegroundWatcher {
         previous.foreground_hwnd == snapshot.foreground_hwnd
             && previous.focus_hwnd == snapshot.focus_hwnd
     });
-    let pinyin_edited = same_window
+    let pinyin_span = same_window
+        .then(|| {
+            last_snapshot.as_ref().and_then(|previous| {
+                pinyin_edit_span(&previous.text_snapshot, &snapshot.text_snapshot)
+            })
+        })
+        .flatten();
+    let line_changed = same_window
         && last_snapshot.as_ref().is_some_and(|previous| {
-            looks_like_pinyin_edit(&previous.text_snapshot, &snapshot.text_snapshot)
+            previous.text_snapshot.line_text != snapshot.text_snapshot.line_text
+                || previous.text_snapshot.document_len_utf16
+                    != snapshot.text_snapshot.document_len_utf16
         });
     if !same_window {
-        last_pinyin_edit_at = None;
-    } else if pinyin_edited {
-        last_pinyin_edit_at = Some(Instant::now());
+        last_pinyin_edit = None;
+    } else if let Some(span) = pinyin_span {
+        last_pinyin_edit = Some((Instant::now(), span));
+    } else if line_changed {
+        // A non-pinyin edit (CJK commit, paste, deletion elsewhere) ends the
+        // composition: drop the window so parked text responds immediately.
+        last_pinyin_edit = None;
     }
-    let recent_pinyin_edit = last_pinyin_edit_at
-        .is_some_and(|at| at.elapsed() <= RECENT_PINYIN_EDIT_WINDOW);
+    let recent_pinyin_edit = last_pinyin_edit
+        .filter(|(at, _)| at.elapsed() <= RECENT_PINYIN_EDIT_WINDOW)
+        .map(|(_, span)| span);
 
                     // Skip IME switching if the user is actively composing (pinyin input, etc.)
                     let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
@@ -426,20 +440,19 @@ fn classify_snapshot_transition_with_state(
     current: &ForegroundSnapshot,
     suppressed_text_edit: bool,
 ) -> SnapshotTransition {
-    classify_snapshot_transition(previous, current, suppressed_text_edit, false)
+    classify_snapshot_transition(previous, current, suppressed_text_edit, None)
 }
 
-/// `recent_pinyin_edit` is true when the line text changed by pinyin-style
-/// typing within `RECENT_PINYIN_EDIT_WINDOW`, i.e. the caret sits in live IME
-/// composition rather than in text that has been parked for a while. RichEdit
-/// controls expose the composition string in their text buffer, so a caret moved
-/// inside a pinyin block is only distinguishable from parked committed text by
-/// how recently that pinyin itself changed.
+/// `recent_pinyin_edit` is the span of the last pinyin-style edit when it
+/// happened within `RECENT_PINYIN_EDIT_WINDOW`; the caret sits in live IME
+/// composition only when its pinyin run overlaps that span. RichEdit controls
+/// expose the composition string in their text buffer, so position + recency is
+/// what separates live pinyin from parked committed text elsewhere on the line.
 fn classify_snapshot_transition(
     previous: Option<&ForegroundSnapshot>,
     current: &ForegroundSnapshot,
     suppressed_text_edit: bool,
-    recent_pinyin_edit: bool,
+    recent_pinyin_edit: Option<(usize, usize)>,
 ) -> SnapshotTransition {
     let Some(previous) = previous else {
         return SnapshotTransition::Emit;
@@ -574,12 +587,17 @@ fn classify_snapshot_transition(
         // mixed lines (e.g. "这三个bug好像").
         // IME composition only exists while the IME is in Chinese mode; in English
         // mode the same lowercase text is committed input, so moves must emit.
-        if recent_pinyin_edit
-            && current.ime_mode != Some(InputMode::English)
-            && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
-                .is_some()
-        {
-            return SnapshotTransition::Ignore;
+        // Suppress only when the caret's pinyin run overlaps the span that was
+        // just edited: pinyin typed elsewhere on the line must not swallow moves.
+        if current.ime_mode != Some(InputMode::English) {
+            if let (Some(span), Some(run)) = (
+                recent_pinyin_edit,
+                pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars),
+            ) {
+                if span_touches_run(span, run) {
+                    return SnapshotTransition::Ignore;
+                }
+            }
         }
 
         // Detect UIA lag where cursor jumps from end-of-line to start but line_index didn't update.
@@ -768,13 +786,18 @@ fn looks_like_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool 
         || previous.selection_start_utf16 != previous.selection_end_utf16
 }
 
-/// True when the line change is confined to lowercase ASCII / apostrophe
-/// characters: pinyin typing, composition revision, or backspace inside the
-/// composition. Pastes and CJK commits do not count, so they end the live
-/// composition window instead of extending it.
-fn looks_like_pinyin_edit(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
+/// Character span (in the current line) of a pinyin-style edit: the changed
+/// region is confined to lowercase ASCII / apostrophe characters, as happens
+/// when typing pinyin, revising the composition, or backspacing inside it.
+/// Pastes and CJK commits do not count. The span lets the watcher suppress
+/// caret moves only inside the pinyin block that is actually being typed,
+/// instead of anywhere on the line.
+fn pinyin_edit_span(
+    previous: &TextSnapshot,
+    current: &TextSnapshot,
+) -> Option<(usize, usize)> {
     if previous.line_index != current.line_index || previous.line_text == current.line_text {
-        return false;
+        return None;
     }
 
     let prev_chars: Vec<char> = previous.line_text.chars().collect();
@@ -800,12 +823,30 @@ fn looks_like_pinyin_edit(previous: &TextSnapshot, current: &TextSnapshot) -> bo
     let prev_changed = &prev_chars[common_prefix_len..prev_chars.len() - common_suffix_len];
     let curr_changed = &curr_chars[common_prefix_len..curr_chars.len() - common_suffix_len];
     if prev_changed.is_empty() && curr_changed.is_empty() {
-        return false;
+        return None;
     }
 
     let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
-    prev_changed.iter().all(|&ch| is_pinyin_char(ch))
-        && curr_changed.iter().all(|&ch| is_pinyin_char(ch))
+    if !prev_changed.iter().all(|&ch| is_pinyin_char(ch))
+        || !curr_changed.iter().all(|&ch| is_pinyin_char(ch))
+    {
+        return None;
+    }
+
+    Some((
+        common_prefix_len,
+        common_prefix_len + curr_changed.len(),
+    ))
+}
+
+/// True when the pinyin run at the caret overlaps the recently edited span.
+/// A zero-length span (backspace inside the composition) counts as a point.
+fn span_touches_run(span: (usize, usize), run: (usize, usize)) -> bool {
+    if span.0 == span.1 {
+        run.0 <= span.0 && span.0 <= run.1
+    } else {
+        run.0 < span.1 && run.1 > span.0
+    }
 }
 
 /// Detect if the line text change looks like IME composition (pinyin input)
@@ -3745,7 +3786,7 @@ mod tests {
         current.ime_mode = Some(InputMode::Chinese);
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((2, 5))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3754,28 +3795,26 @@ mod tests {
     fn detects_pinyin_typing_edits_only() {
         let text = |line: &str| snapshot(line).text_snapshot;
         // Pinyin growth and backspace inside the composition count as live pinyin.
-        assert!(super::looks_like_pinyin_edit(
-            &text("变成中文"),
-            &text("变成ces中文")
-        ));
-        assert!(super::looks_like_pinyin_edit(
-            &text("变成ces中文"),
-            &text("变成ce中文")
-        ));
+        assert_eq!(
+            super::pinyin_edit_span(&text("变成中文"), &text("变成ces中文")),
+            Some((2, 5))
+        );
+        assert!(super::pinyin_edit_span(&text("变成ces中文"), &text("变成ce中文")).is_some());
         // A CJK commit ends the composition.
-        assert!(!super::looks_like_pinyin_edit(
-            &text("变成ces中文"),
-            &text("变成测试中文")
-        ));
+        assert!(super::pinyin_edit_span(&text("变成ces中文"), &text("变成测试中文")).is_none());
         // Pasting ordinary text (with CJK) must not extend the window.
-        assert!(!super::looks_like_pinyin_edit(
-            &text(""),
-            &text("嗯，这三个bug好像都修好了。")
-        ));
-        assert!(!super::looks_like_pinyin_edit(
-            &text("abc"),
-            &text("abc")
-        ));
+        assert!(super::pinyin_edit_span(&text(""), &text("嗯，这三个bug好像都修好了。")).is_none());
+        assert!(super::pinyin_edit_span(&text("abc"), &text("abc")).is_none());
+    }
+
+    #[test]
+    fn pinyin_span_only_covers_the_edited_run() {
+        // "试一下bug修复": pinyin edited at 修复 ([6, 8)) must not cover "bug" ([3, 6)).
+        assert!(!super::span_touches_run((6, 8), (3, 6)));
+        assert!(super::span_touches_run((5, 8), (5, 8)));
+        // Backspace inside the composition is a zero-length span at the caret.
+        assert!(super::span_touches_run((6, 6), (5, 8)));
+        assert!(!super::span_touches_run((9, 9), (5, 8)));
     }
 
     #[test]
@@ -3795,7 +3834,7 @@ mod tests {
         current.text_snapshot.selection_end_utf16 = 67;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((5, 8))),
             super::SnapshotTransition::Emit
         );
     }
@@ -3848,7 +3887,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 21;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((21, 22))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3872,7 +3911,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 21;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::classify_snapshot_transition(Some(&previous), &current, false, None),
             super::SnapshotTransition::Emit
         );
     }
@@ -3897,7 +3936,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((0, 3))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3921,7 +3960,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::classify_snapshot_transition(Some(&previous), &current, false, None),
             super::SnapshotTransition::Emit
         );
     }
@@ -3944,7 +3983,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((0, 3))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3967,7 +4006,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((0, 3))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -3993,7 +4032,7 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 0;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((0, 3))),
             super::SnapshotTransition::Ignore
         );
     }
@@ -4020,11 +4059,11 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 7;
 
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::classify_snapshot_transition(Some(&previous), &current, false, None),
             super::SnapshotTransition::Emit
         );
         assert_eq!(
-            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::classify_snapshot_transition(Some(&previous), &current, false, Some((5, 8))),
             super::SnapshotTransition::Ignore
         );
     }
