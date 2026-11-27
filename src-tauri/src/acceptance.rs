@@ -161,7 +161,7 @@ fn classify_at(text: &str, cursor_chars: usize) -> SampleResult {
                 line_number,
                 column: context.cursor(),
                 current_char,
-                mode: Some(decision.mode.to_string()),
+                mode: decision.mode.map(|mode| mode.to_string()),
                 reason: Some(decision.reason.to_string()),
             }
         }
@@ -208,6 +208,11 @@ fn line_at_cursor(text: &str, cursor_chars: usize) -> (String, usize, usize) {
 
 fn draw_result(ui: &mut egui::Ui, result: &SampleResult, language: Language, focused: bool) {
     let texts = language.texts();
+    let mode_text = result
+        .mode
+        .as_deref()
+        .map(|mode| language.mode_label(Some(mode)))
+        .unwrap_or(texts.mode_ambiguous);
     let accent = match result.mode.as_deref() {
         Some("chinese") => Color32::from_rgb(176, 66, 48),
         Some("english") => Color32::from_rgb(35, 95, 155),
@@ -223,12 +228,10 @@ fn draw_result(ui: &mut egui::Ui, result: &SampleResult, language: Language, foc
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(texts.target_mode).strong());
-                ui.label(
-                    RichText::new(language.mode_label(result.mode.as_deref()))
-                        .strong()
-                        .size(18.0)
-                        .color(accent),
-                );
+                ui.label(RichText::new(mode_text).strong().size(18.0).color(accent));
+                if result.mode.is_none() {
+                    ui.label(RichText::new(texts.acceptance_keep_current).small().weak());
+                }
                 if focused {
                     ui.label(RichText::new(texts.acceptance_testing).small().weak());
                 }
@@ -352,11 +355,51 @@ mod tests {
     }
 
     #[test]
-    fn blank_line_falls_back_to_chinese() {
+    fn blank_line_has_no_signal() {
         let result = classify_at("first\n\nthird", 6);
         assert_eq!(result.line_text, "");
+        assert_eq!(result.mode, None);
+        assert_eq!(result.reason.as_deref(), Some("no_signal"));
+    }
+
+    #[test]
+    fn mixed_space_prefers_nearer_token() {
+        let result = classify_at(
+            "今天我在写一个 Rust 项目，用来处理 Windows 输入法切换。",
+            21,
+        );
+        assert_eq!(result.mode.as_deref(), Some("english"));
+    }
+
+    #[test]
+    fn neutral_gap_prefers_left_language() {
+        let result = classify_at("中  E", 2);
         assert_eq!(result.mode.as_deref(), Some("chinese"));
-        assert_eq!(result.reason.as_deref(), Some("default_chinese"));
+        assert_eq!(result.reason.as_deref(), Some("neighbor_chinese_bias"));
+    }
+
+    #[test]
+    fn acceptance_examples_follow_neutral_boundary_rule() {
+        let spaced = classify_at("中文     english", 5);
+        assert_eq!(spaced.mode.as_deref(), Some("chinese"));
+
+        let parenthesized = classify_at("中文 () english", 4);
+        assert_eq!(parenthesized.mode.as_deref(), Some("chinese"));
+
+        let adjacent = classify_at("中文 english", 3);
+        assert_eq!(adjacent.mode.as_deref(), Some("english"));
+    }
+
+    #[test]
+    fn leading_code_indent_preserves_current_mode() {
+        let line = "    // 光标放在这条中文注释里时，目标应该是中文。";
+
+        let in_indent = classify_at(line, 1);
+        assert_eq!(in_indent.mode, None);
+        assert_eq!(in_indent.reason.as_deref(), Some("no_nearby_signal"));
+
+        let at_comment = classify_at(line, 7);
+        assert_eq!(at_comment.mode.as_deref(), Some("chinese"));
     }
 
     #[test]

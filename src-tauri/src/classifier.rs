@@ -15,7 +15,8 @@ pub enum DecisionReason {
     CurrentCharEnglish,
     NeighborChineseBias,
     NeighborEnglishBias,
-    DefaultChinese,
+    NoSignal,
+    NoNearbySignal,
 }
 
 impl fmt::Display for DecisionReason {
@@ -25,14 +26,15 @@ impl fmt::Display for DecisionReason {
             Self::CurrentCharEnglish => write!(f, "current_char_english"),
             Self::NeighborChineseBias => write!(f, "neighbor_chinese_bias"),
             Self::NeighborEnglishBias => write!(f, "neighbor_english_bias"),
-            Self::DefaultChinese => write!(f, "default_chinese"),
+            Self::NoSignal => write!(f, "no_signal"),
+            Self::NoNearbySignal => write!(f, "no_nearby_signal"),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
-    pub mode: InputMode,
+    pub mode: Option<InputMode>,
     pub reason: DecisionReason,
 }
 
@@ -40,39 +42,64 @@ pub fn classify(context: &LineContext) -> Decision {
     match classify_char(context.current_char()) {
         CharKind::Chinese => {
             return Decision {
-                mode: InputMode::Chinese,
+                mode: Some(InputMode::Chinese),
                 reason: DecisionReason::CurrentCharChinese,
             };
         }
         CharKind::English => {
             return Decision {
-                mode: InputMode::English,
+                mode: Some(InputMode::English),
                 reason: DecisionReason::CurrentCharEnglish,
             };
         }
         CharKind::Other => {}
     }
 
-    let previous = nearest_signal(context.chars_before_cursor());
-    let next = nearest_signal(context.chars_after_cursor());
+    let chars: Vec<char> = context.line().chars().collect();
+    let cursor = context.cursor().min(chars.len());
 
-    match (previous, next) {
-        (CharKind::Chinese, CharKind::Chinese)
-        | (CharKind::Chinese, CharKind::Other)
-        | (CharKind::Other, CharKind::Chinese) => Decision {
-            mode: InputMode::Chinese,
+    if let Some(kind) = chars.get(cursor).and_then(|&ch| signal_kind(ch)) {
+        return neighbor_decision(kind);
+    }
+
+    let left = (0..cursor.saturating_sub(1))
+        .rev()
+        .find_map(|index| signal_at(&chars, index));
+    let right = (cursor..chars.len()).find_map(|index| signal_at(&chars, index));
+
+    match left {
+        Some(kind) => neighbor_decision(kind),
+        None if right.is_some() => ambiguous(DecisionReason::NoNearbySignal),
+        None => ambiguous(DecisionReason::NoSignal),
+    }
+}
+
+fn neighbor_decision(kind: CharKind) -> Decision {
+    match kind {
+        CharKind::Chinese => Decision {
+            mode: Some(InputMode::Chinese),
             reason: DecisionReason::NeighborChineseBias,
         },
-        (CharKind::English, CharKind::English)
-        | (CharKind::English, CharKind::Other)
-        | (CharKind::Other, CharKind::English) => Decision {
-            mode: InputMode::English,
+        CharKind::English => Decision {
+            mode: Some(InputMode::English),
             reason: DecisionReason::NeighborEnglishBias,
         },
-        _ => Decision {
-            mode: InputMode::Chinese,
-            reason: DecisionReason::DefaultChinese,
-        },
+        CharKind::Other => ambiguous(DecisionReason::NoSignal),
+    }
+}
+
+fn ambiguous(reason: DecisionReason) -> Decision {
+    Decision { mode: None, reason }
+}
+
+fn signal_at(chars: &[char], index: usize) -> Option<CharKind> {
+    chars.get(index).and_then(|&ch| signal_kind(ch))
+}
+
+fn signal_kind(ch: char) -> Option<CharKind> {
+    match classify_char(Some(ch)) {
+        CharKind::Other => None,
+        kind => Some(kind),
     }
 }
 
@@ -82,13 +109,6 @@ fn classify_char(ch: Option<char>) -> CharKind {
         Some(value) if value.is_ascii_alphabetic() => CharKind::English,
         Some(_) | None => CharKind::Other,
     }
-}
-
-fn nearest_signal(chars: impl Iterator<Item = char>) -> CharKind {
-    chars
-        .map(|ch| classify_char(Some(ch)))
-        .find(|kind| *kind != CharKind::Other)
-        .unwrap_or(CharKind::Other)
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -115,26 +135,128 @@ mod tests {
 
     #[test]
     fn picks_chinese_when_cursor_is_after_chinese_char() {
-        let decision = classify(&context("abc中文", 4)); //  cursor is after the Chinese character '中'
-        assert_eq!(decision.mode, InputMode::Chinese);
+        let decision = classify(&context("abc中文", 4));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
     }
 
     #[test]
     fn picks_english_when_cursor_is_after_english_char() {
-        let decision = classify(&context("中文abc", 3)); //  cursor is after the English character 'a'
-        assert_eq!(decision.mode, InputMode::English);
+        let decision = classify(&context("中文abc", 3));
+        assert_eq!(decision.mode, Some(InputMode::English));
     }
 
     #[test]
     fn uses_neighbor_bias_for_punctuation_gap() {
-        let decision = classify(&context("中文 () 中文", 3)); //  cursor is after the punctuation character '('
-        assert_eq!(decision.mode, InputMode::Chinese);
+        let decision = classify(&context("中文 () 中文", 3));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
     }
 
     #[test]
-    fn falls_back_to_chinese_when_no_signal_exists() {
-        let decision = classify(&context("12345", 2)); //  cursor is after the number character '2'
-        assert_eq!(decision.mode, InputMode::Chinese);
-        assert_eq!(decision.reason, DecisionReason::DefaultChinese);
+    fn right_adjacent_signal_wins_across_space() {
+        let decision = classify(&context("中文 Windows", 3));
+        assert_eq!(decision.mode, Some(InputMode::English));
+        assert_eq!(decision.reason, DecisionReason::NeighborEnglishBias);
+    }
+
+    #[test]
+    fn right_adjacent_chinese_wins_across_space() {
+        let decision = classify(&context("English 中文", 8));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
+        assert_eq!(decision.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn neutral_gap_length_does_not_change_left_bias() {
+        for line in ["中  E", "中   E"] {
+            let decision = classify(&context(line, 2));
+            assert_eq!(decision.mode, Some(InputMode::Chinese));
+            assert_eq!(decision.reason, DecisionReason::NeighborChineseBias);
+        }
+    }
+
+    #[test]
+    fn neutral_gap_between_languages_follows_left_language() {
+        let decision = classify(&context("English   中文", 8));
+        assert_eq!(decision.mode, Some(InputMode::English));
+        assert_eq!(decision.reason, DecisionReason::NeighborEnglishBias);
+    }
+
+    #[test]
+    fn space_before_english_keeps_left_language() {
+        let decision = classify(&context("中文     english", 5));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
+        assert_eq!(decision.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn parentheses_around_cursor_stay_chinese() {
+        let decision = classify(&context("中文 () english", 4));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
+        assert_eq!(decision.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn no_separator_prefers_left_char() {
+        let decision = classify(&context("中文english", 2));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
+        assert_eq!(decision.reason, DecisionReason::CurrentCharChinese);
+    }
+
+    #[test]
+    fn leading_neutral_gap_preserves_current_mode() {
+        let in_gap = classify(&context("   english", 0));
+        assert_eq!(in_gap.mode, None);
+        assert_eq!(in_gap.reason, DecisionReason::NoNearbySignal);
+
+        let at_word_start = classify(&context("   english", 3));
+        assert_eq!(at_word_start.mode, Some(InputMode::English));
+        assert_eq!(at_word_start.reason, DecisionReason::NeighborEnglishBias);
+    }
+
+    #[test]
+    fn leading_code_indent_does_not_take_comment_language() {
+        let line = "    // 光标放在这条中文注释里时，目标应该是中文。";
+
+        let in_indent = classify(&context(line, 1));
+        assert_eq!(in_indent.mode, None);
+        assert_eq!(in_indent.reason, DecisionReason::NoNearbySignal);
+
+        let at_comment = classify(&context(line, 7));
+        assert_eq!(at_comment.mode, Some(InputMode::Chinese));
+        assert_eq!(at_comment.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn neutral_digits_do_not_participate() {
+        let decision = classify(&context("中文 123 english", 4));
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
+        assert_eq!(decision.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn punctuation_gap_follows_left_language() {
+        let line = "Mixed line: 这里是中文 and English in the same line.";
+
+        let after_colon = classify(&context(line, 11));
+        assert_eq!(after_colon.mode, Some(InputMode::English));
+        assert_eq!(after_colon.reason, DecisionReason::NeighborEnglishBias);
+
+        let before_chinese = classify(&context(line, 12));
+        assert_eq!(before_chinese.mode, Some(InputMode::Chinese));
+        assert_eq!(before_chinese.reason, DecisionReason::NeighborChineseBias);
+    }
+
+    #[test]
+    fn pure_symbols_have_no_signal() {
+        let decision = classify(&context("1235!@#\\~", 4));
+        assert_eq!(decision.mode, None);
+        assert_eq!(decision.reason, DecisionReason::NoSignal);
+    }
+
+    #[test]
+    fn neutral_only_line_has_no_signal() {
+        let decision = classify(&context("   ", 1));
+        assert_eq!(decision.mode, None);
+        assert_eq!(decision.reason, DecisionReason::NoSignal);
     }
 }

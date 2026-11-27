@@ -1,4 +1,4 @@
-use crate::classifier::{classify, Decision, DecisionReason};
+use crate::classifier::{classify, Decision};
 use crate::config::AppConfig;
 use crate::context::LineContext;
 use crate::events::WatcherEventSink;
@@ -1874,7 +1874,7 @@ fn print_snapshot_decision(
     let current_mode = snapshot.ime_mode;
     match classify_snapshot(edit) {
         Ok(decision) => {
-            if should_preserve_current_mode(edit, &decision) {
+            if should_preserve_current_mode(&decision) {
                 println!(
                     "{}IME{}      current={}  target={}",
                     COLOR_CYAN,
@@ -1884,13 +1884,13 @@ fn print_snapshot_decision(
                 );
                 if debug {
                     println!(
-                        "{}Decision{} skipped  reason=weak_signal_preserve_mode  classifier_reason={}",
+                        "{}Decision{} skipped  reason=preserve_current_mode  classifier_reason={}",
                         COLOR_DIM, STYLE_RESET, decision.reason
                     );
                 }
                 println!(
-                    "{}Switch{}   skipped  reason=weak_signal_preserve_mode",
-                    COLOR_YELLOW, STYLE_RESET
+                    "{}Switch{}   skipped  reason={}",
+                    COLOR_YELLOW, STYLE_RESET, decision.reason
                 );
 
                 emit_watcher_event(
@@ -1922,12 +1922,16 @@ fn print_snapshot_decision(
                 return;
             }
 
+            let Some(target_mode) = decision.mode else {
+                return;
+            };
+
             println!(
                 "{}IME{}      current={}  target={}",
                 COLOR_CYAN,
                 STYLE_RESET,
                 format_mode(current_mode),
-                format_mode(Some(decision.mode))
+                format_mode(Some(target_mode))
             );
             if debug {
                 println!(
@@ -1935,7 +1939,7 @@ fn print_snapshot_decision(
                     COLOR_DIM, STYLE_RESET, decision.reason
                 );
             }
-            let switch_result = print_watcher_switch(decision.mode);
+            let switch_result = print_watcher_switch(target_mode);
             let (switched, error) = match switch_result {
                 Ok(WatcherSwitchOutcome::Applied) => (true, None),
                 Ok(WatcherSwitchOutcome::SkippedAlreadyMatched)
@@ -1950,7 +1954,7 @@ fn print_snapshot_decision(
                     line_text: edit.line_text.clone(),
                     source: edit.source.to_string(),
                     current_mode: current_mode.map(|m| format!("{}", m)),
-                    target_mode: Some(format!("{}", decision.mode)),
+                    target_mode: Some(format!("{}", target_mode)),
                     switched,
                     preserved: false,
                     reason: format!("{}", decision.reason),
@@ -2023,8 +2027,8 @@ fn classify_snapshot(snapshot: &TextSnapshot) -> Result<Decision, (usize, usize)
     Ok(classify(&context))
 }
 
-fn should_preserve_current_mode(snapshot: &TextSnapshot, decision: &Decision) -> bool {
-    decision.reason == DecisionReason::DefaultChinese && is_weak_signal_line(snapshot)
+fn should_preserve_current_mode(decision: &Decision) -> bool {
+    decision.mode.is_none()
 }
 
 fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
@@ -3034,7 +3038,7 @@ mod tests {
 
         let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
 
-        assert_eq!(decision.mode, InputMode::English);
+        assert_eq!(decision.mode, Some(InputMode::English));
     }
 
     #[test]
@@ -3049,48 +3053,45 @@ mod tests {
     }
 
     #[test]
-    fn preserves_mode_for_blank_default_english_line() {
+    fn preserves_mode_for_blank_line() {
         let snapshot = snapshot("");
         let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
 
-        assert_eq!(
-            decision.reason,
-            crate::classifier::DecisionReason::DefaultChinese
-        );
-        assert!(super::should_preserve_current_mode(
-            &snapshot.text_snapshot,
-            &decision
-        ));
+        assert_eq!(decision.reason, crate::classifier::DecisionReason::NoSignal);
+        assert!(super::should_preserve_current_mode(&decision));
     }
 
     #[test]
-    fn preserves_mode_for_uia_placeholder_only_default_english_line() {
+    fn preserves_mode_for_uia_placeholder_only_line() {
         let snapshot = uia_snapshot("## --- []");
         let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
 
-        assert_eq!(
-            decision.reason,
-            crate::classifier::DecisionReason::DefaultChinese
-        );
-        assert!(super::should_preserve_current_mode(
-            &snapshot.text_snapshot,
-            &decision
-        ));
+        assert_eq!(decision.reason, crate::classifier::DecisionReason::NoSignal);
+        assert!(super::should_preserve_current_mode(&decision));
     }
 
     #[test]
-    fn does_not_preserve_mode_for_win32_placeholder_only_default_english_line() {
+    fn preserves_mode_for_win32_placeholder_only_line() {
         let snapshot = snapshot("## --- []");
         let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
 
+        assert_eq!(decision.reason, crate::classifier::DecisionReason::NoSignal);
+        assert!(super::should_preserve_current_mode(&decision));
+    }
+
+    #[test]
+    fn neutral_gap_prefers_left_language() {
+        let mut snapshot = snapshot("中  E");
+        snapshot.text_snapshot.line_cursor_chars = 2;
+        snapshot.text_snapshot.line_cursor_utf16 = 2;
+        let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
+
+        assert_eq!(decision.mode, Some(InputMode::Chinese));
         assert_eq!(
             decision.reason,
-            crate::classifier::DecisionReason::DefaultChinese
+            crate::classifier::DecisionReason::NeighborChineseBias
         );
-        assert!(!super::should_preserve_current_mode(
-            &snapshot.text_snapshot,
-            &decision
-        ));
+        assert!(!super::should_preserve_current_mode(&decision));
     }
 
     #[test]
@@ -3099,10 +3100,7 @@ mod tests {
         snapshot.text_snapshot.line_cursor_chars = 1;
         let decision = super::classify_snapshot(&snapshot.text_snapshot).unwrap();
 
-        assert!(!super::should_preserve_current_mode(
-            &snapshot.text_snapshot,
-            &decision
-        ));
+        assert!(!super::should_preserve_current_mode(&decision));
     }
 
     #[test]

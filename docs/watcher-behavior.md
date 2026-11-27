@@ -20,8 +20,8 @@ watcher 以固定间隔（默认 250ms）重复执行以下步骤：
    - 判定本轮是否 **Emit**（触发分类）、**Ignore**（静默跳过）或 **SuppressedTextEdit**（编辑抑制）
 
 3. **若 Emit → `print_snapshot_decision()`**
-   - `classify()` → 得到目标模式（Chinese / English）和原因
-   - `should_preserve_current_mode()` → 弱信号行是否保持当前模式
+   - `classify()` → 得到目标模式（Chinese / English / Ambiguous）和原因
+   - `should_preserve_current_mode()` → 无信号或弱信号是否保持当前模式
    - `maybe_switch_watcher_mode()` → 若目标 ≠ 当前，执行 IME 切换
 
 ---
@@ -53,22 +53,30 @@ watcher 以固定间隔（默认 250ms）重复执行以下步骤：
 |--------------|------|
 | CJK 汉字 | `Chinese` / `CurrentCharChinese` |
 | ASCII 字母 | `English` / `CurrentCharEnglish` |
-| 数字 / 符号 / 空白 / 越界 | 看左右最近非符号字符 |
+| 空白 / 标点 / 括号 / 数字 / 符号 / 其他字符 | 先看紧邻字符，再看左侧最近词块 |
 
-左右邻居判断：
-- 左右最近信号都是中文 → `Chinese` / `NeighborChineseBias`
-- 左右最近信号都是英文 → `English` / `NeighborEnglishBias`
-- 无信号（空白行）→ `Chinese` / `DefaultChinese`
+中性字符（空白、标点、括号、数字、符号、emoji 等）不参与语言判断，但决定光标是否“紧贴”某个词块：
 
-### Step 2: `should_preserve_current_mode()` — 弱信号保护
+1. 光标左侧紧邻的中文/英文 → 左侧语言
+2. 否则，光标右侧紧邻的中文/英文 → 右侧语言
+3. 否则，取左侧最近的中文/英文
+4. 否则 → 保持当前输入法（右侧远处的中文/英文不接管）
+
+- 中性字符的数量和种类不影响结果；只有“有没有”分隔符影响光标是否紧贴。
+- 左右都紧贴且语言不同（中间没有分隔符）时，左侧字符优先；例如 `中文|English` → 中文。
+- 纯空白 / 纯符号行 → `NoSignal`，保持当前输入法。
+- 光标左侧没有语言、右侧语言又不紧贴 → `NoNearbySignal`，保持当前输入法。
+
+### Step 2: `should_preserve_current_mode()` — 无信号/弱信号保护
 
 ```rust
-decision.reason == DecisionReason::DefaultChinese && is_weak_signal_line(snapshot)
+decision.mode.is_none()
 ```
 
-`is_weak_signal_line` 为真当且仅当：
+`mode` 为 `None` 表示分类器无法确定语言，包括：
 - `line_text.trim().is_empty()`（空白或纯空格）
-- 或 `source == "uia_text_pattern"` 且行内只有占位符号
+- 整行只有中性字符（例如纯数字、纯符号、纯标点）
+- 光标左侧没有语言信号，且右侧语言不紧贴（例如代码行首缩进）
 
 **若满足 → target_mode = current_mode，不调用 IME 写入。**
 
@@ -84,12 +92,12 @@ decision.reason == DecisionReason::DefaultChinese && is_weak_signal_line(snapsho
 |------|------|
 | 应用切换 | `foreground_hwnd` 变化 → **Emit** |
 | 文本提取 | 空白行，`line_text = ""` |
-| `classify()` | `DefaultChinese` / `Chinese` |
-| `should_preserve_current_mode()` | **true**（空白行是弱信号） |
+| `classify()` | `NoSignal` / `Ambiguous` |
+| `should_preserve_current_mode()` | **true**（无信号） |
 | 切换行为 | `target_mode = current_mode = Chinese`，不写入 IME |
 | **结果** | **保持中文** |
 
-> 弱信号保护优先于 `DefaultChinese`。应用切换不会强制空白行改变输入法。
+> 无信号保护优先于任何默认语言。应用切换不会强制空白行改变输入法。
 
 ---
 
@@ -139,12 +147,28 @@ decision.reason == DecisionReason::DefaultChinese && is_weak_signal_line(snapsho
 |------|------|
 | 光标跳转 | 行号变化 → **Emit** |
 | 文本提取 | `line_text = ""` |
-| `classify()` | `DefaultChinese` / `Chinese` |
-| `should_preserve_current_mode()` | **true**（空白行是弱信号） |
+| `classify()` | `NoSignal` / `Ambiguous` |
+| `should_preserve_current_mode()` | **true**（无信号） |
 | 切换行为 | `target_mode = current_mode`，不写入 IME |
 | **结果** | **保持当前模式**（中文环境保持中文，英文环境保持英文） |
 
 > 空白行是"透明"的：不主动切换，继承当前输入法状态。
+
+### 场景 E：中英文之间隔着空格
+
+**用户状态**：中文段落中点击英文词 `Windows` 前面。
+
+| 光标位置 | 判定 |
+|----------|------|
+| `处理\| Windows`（汉字后、空格前） | 当前字符是汉字 → **中文** |
+| `处理 \|Windows`（空格后、W 前） | 光标紧贴右侧 `W` → **英文** |
+| `中  E`（光标在空格区，左右都不紧贴） | 左侧优先 → **中文** |
+| `中   E`（光标在空格区，左右都不紧贴） | 左侧优先 → **中文** |
+| `中文   \|  english`（光标在空格区） | 左侧优先 → **中文** |
+| `中文 (\|) english`（括号和空格都是中性分隔符） | 左侧优先 → **中文** |
+| `中文 \|english`（光标紧贴 `e`） | 右侧优先 → **英文** |
+| `    \|// 中文注释`（行首缩进，未进入注释正文） | 左侧无语言、右侧不紧贴 → **保持当前模式** |
+| `    // \|中文注释`（紧贴中文正文） | 右侧紧贴中文 → **中文** |
 
 ---
 

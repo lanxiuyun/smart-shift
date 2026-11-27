@@ -106,7 +106,7 @@ The former Tauri + Vue shell has been removed. All UI, tray handling, configurat
 | Tray | **`tray-icon` 0.27 + muda menu**. Runs on the eframe/winit main thread |
 | Frontend role | **Hybrid resident mode**. Starts hidden; window serves as status/log/configuration panel |
 | Release scope | **Public release**. Needs compatibility, onboarding, installer, docs |
-| Weak-signal strategy | **Blank lines default to Chinese**. Classifier defaults to Chinese until an explicit English signal appears |
+| Weak-signal strategy | **Adjacent-first with left bias**. Neutral separators only determine whether a token is touching; the right side takes over only when adjacent, otherwise the left language wins, and no left signal keeps the current mode |
 | Monaco editor strategy | **VS Code extension + Named Pipe**. UIA TextPattern is broken for Monaco; extension provides reliable text extraction |
 | Configuration | **JSON file** at `%LOCALAPPDATA%\smart-shift\config.json`; imports the old Tauri config once when present |
 
@@ -331,9 +331,16 @@ The watcher polls on an interval and must **only emit on cursor/focus relocation
 - **IME composition** (pinyin input, Japanese IME, etc.)
 - **The Smart Shift process itself** (the acceptance page must not feed back into the watcher)
 
-### Weak Signal Protection
+### Ambiguity and Weak Signal Protection
 
-Blank lines or placeholder-only UIA lines may classify with `reason=default_chinese`. The watcher treats weak-signal blank/placeholder lines as **preserve-current-mode** territory and skips auto-switching.
+Chinese and English characters are language tokens. Whitespace, punctuation, brackets, digits, symbols, emoji, and other unmapped characters are neutral separators. Neutral separators never vote for a language, but they determine whether a token is touching the caret:
+
+- Left character is Chinese/English → use that language.
+- Otherwise, right character is Chinese/English → use that language.
+- Otherwise, nearest Chinese/English on the left → use that language.
+- Otherwise → `mode = None`: `NoSignal` when the line has no language at all, `NoNearbySignal` when language exists only to the right and is not adjacent.
+
+Separator count and type do not matter. At a direct language-language boundary with no separator, the left character wins. The watcher preserves the current IME for every `mode = None` decision (`should_preserve_current_mode` checks `decision.mode.is_none()`).
 
 ### UIA Line Semantics
 
@@ -407,6 +414,7 @@ Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri 
 - When modifying watcher behavior, **add or update unit tests** in `src-tauri/src/platform/windows.rs`.
 - Be careful with UIA lines, wrapped visible lines, and raw newline-delimited lines; they are not interchangeable.
 - Microsoft Pinyin compatibility requires the conversion-mode path (`IME_CMODE_NATIVE`), not only IMM open status.
+- The classifier uses adjacent-first, left-bias resolution; neutral separators only affect adjacency. `NoSignal` and `NoNearbySignal` must preserve the current mode, never force Chinese.
 - Never slice a `&str` by a character count. Convert character offsets to UTF-16 with `utf16_len_of_char_prefix` (or use `char_indices`) before taking lengths; CJK text makes byte and character offsets diverge.
 - `WatcherEvent` is emitted on every watcher trigger; when adding fields, update the logger (`logger.rs`) and the egui renderer (`ui.rs`).
 - Keep the `windows` crate at 0.62 while wgpu 0.37 is in use; a 0.61 pin breaks `gpu-allocator`/`wgpu-hal` type compatibility.

@@ -39,17 +39,4 @@ impl LineContext {
     pub fn next_char(&self) -> Option<char> {
         self.line.chars().nth(self.cursor)
     }
-
-    pub fn chars_before_cursor(&self) -> impl Iterator<Item = char> + '_ {
-        self.line
-            .chars()
-            .take(self.cursor.saturating_sub(1))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-    }
-
-    pub fn chars_after_cursor(&self) -> impl Iterator<Item = char> + '_ {
-        self.line.chars().skip(self.cursor)
-    }
 }
