@@ -426,6 +426,10 @@ fn classify_snapshot_transition_with_state(
     }
 
     if previous_text.document_len_utf16 != current_text.document_len_utf16 {
+        if whitespace_insertion_switches_mode(previous_text, current_text, current.ime_mode) {
+            return SnapshotTransition::Emit;
+        }
+
         if looks_like_text_edit(previous_text, current_text) {
             return SnapshotTransition::SuppressedTextEdit;
         }
@@ -464,6 +468,10 @@ fn classify_snapshot_transition_with_state(
     }
 
     if previous_text.line_text != current_text.line_text {
+        if whitespace_insertion_switches_mode(previous_text, current_text, current.ime_mode) {
+            return SnapshotTransition::Emit;
+        }
+
         // Detect typing: if line text changed in a way consistent with inserting
         // a character at the cursor position, suppress the switch.
         if looks_like_typing(previous_text, current_text) {
@@ -535,6 +543,50 @@ fn looks_like_text_edit(previous: &TextSnapshot, current: &TextSnapshot) -> bool
 
 fn caret_at_line_end(snapshot: &TextSnapshot) -> bool {
     snapshot.line_cursor_chars == snapshot.line_text.chars().count()
+}
+
+/// Typing a space at a language seam is an intentional exception to "edits never
+/// trigger": after the space the caret sits next to the other language, so the
+/// decision is re-evaluated as if the caret had been moved there.
+fn whitespace_insertion_switches_mode(
+    previous: &TextSnapshot,
+    current: &TextSnapshot,
+    current_mode: Option<InputMode>,
+) -> bool {
+    if !is_whitespace_insertion_at_caret(previous, current) {
+        return false;
+    }
+
+    match classify_snapshot(current) {
+        Ok(decision) => decision.mode.is_some() && decision.mode != current_mode,
+        Err(_) => false,
+    }
+}
+
+fn is_whitespace_insertion_at_caret(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
+    if previous.line_index != current.line_index {
+        return false;
+    }
+
+    let prev_chars: Vec<char> = previous.line_text.chars().collect();
+    let curr_chars: Vec<char> = current.line_text.chars().collect();
+    if curr_chars.len() <= prev_chars.len() {
+        return false;
+    }
+
+    let inserted_len = curr_chars.len() - prev_chars.len();
+    let insert_at = previous.line_cursor_chars;
+    if insert_at > prev_chars.len()
+        || current.line_cursor_chars != insert_at + inserted_len
+        || curr_chars[..insert_at] != prev_chars[..insert_at]
+        || curr_chars[insert_at + inserted_len..] != prev_chars[insert_at..]
+    {
+        return false;
+    }
+
+    curr_chars[insert_at..insert_at + inserted_len]
+        .iter()
+        .all(|ch| ch.is_whitespace())
 }
 
 fn looks_like_newline_followup(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
@@ -3595,6 +3647,121 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn emits_when_space_inserted_before_english_word() {
+        let mut previous = snapshot("测试测试cecece");
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("测试测试 cecece");
+        current.text_snapshot.document_len_utf16 = 11;
+        current.text_snapshot.selection_start_utf16 = 5;
+        current.text_snapshot.selection_end_utf16 = 5;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn emits_when_space_inserted_before_chinese_word() {
+        let mut previous = snapshot("cece测试测试");
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.ime_mode = Some(InputMode::English);
+
+        let mut current = snapshot("cece 测试测试");
+        current.text_snapshot.document_len_utf16 = 9;
+        current.text_snapshot.selection_start_utf16 = 5;
+        current.text_snapshot.selection_end_utf16 = 5;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+        current.ime_mode = Some(InputMode::English);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn emits_when_multiple_spaces_inserted_at_seam() {
+        let mut previous = snapshot("测试测试cecece");
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("测试测试   cecece");
+        current.text_snapshot.document_len_utf16 = 13;
+        current.text_snapshot.selection_start_utf16 = 7;
+        current.text_snapshot.selection_end_utf16 = 7;
+        current.text_snapshot.line_cursor_utf16 = 7;
+        current.text_snapshot.line_cursor_chars = 7;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn suppresses_space_insertion_when_mode_already_matches() {
+        let mut previous = snapshot("hello");
+        previous.text_snapshot.selection_start_utf16 = 5;
+        previous.text_snapshot.selection_end_utf16 = 5;
+        previous.text_snapshot.line_cursor_utf16 = 5;
+        previous.text_snapshot.line_cursor_chars = 5;
+        previous.ime_mode = Some(InputMode::English);
+
+        let mut current = snapshot("hello ");
+        current.text_snapshot.document_len_utf16 = 6;
+        current.text_snapshot.selection_start_utf16 = 6;
+        current.text_snapshot.selection_end_utf16 = 6;
+        current.text_snapshot.line_cursor_utf16 = 6;
+        current.text_snapshot.line_cursor_chars = 6;
+        current.ime_mode = Some(InputMode::English);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
+        );
+    }
+
+    #[test]
+    fn suppresses_letter_insertion_at_language_seam() {
+        let mut previous = snapshot("测试测试cecece");
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("测试测试xcecece");
+        current.text_snapshot.document_len_utf16 = 11;
+        current.text_snapshot.selection_start_utf16 = 5;
+        current.text_snapshot.selection_end_utf16 = 5;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
         );
     }
 

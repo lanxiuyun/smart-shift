@@ -331,6 +331,11 @@ The watcher polls on an interval and must **only emit on cursor/focus relocation
 - **IME composition** (pinyin input, Japanese IME, etc.)
 - **The Smart Shift process itself** (the acceptance page must not feed back into the watcher)
 
+**Space exception:** inserting whitespace at the caret is the only typing action that may trigger a
+switch. When the new caret is directly adjacent to a language token on the right and the resulting
+mode differs from the current IME mode, the watcher re-classifies as if the caret had been moved
+there. All other text input remains suppressed.
+
 ### Ambiguity and Weak Signal Protection
 
 Chinese and English characters are language tokens. Whitespace, punctuation, brackets, digits, symbols, emoji, and other unmapped characters are neutral separators. Neutral separators never vote for a language, but they determine whether a token is touching the caret:
