@@ -449,3 +449,51 @@ cd src-tauri && cargo test
 
 127 项测试全部通过。已提交短英文词内移动光标恢复触发；活组合（3 秒内输入）
 仍不触发。
+
+---
+
+## Bug 9：3 秒组合窗口被粘贴/提交中文刷新，已提交文本要等 3 秒才响应光标
+
+**日期**：2026-11-28
+
+### 现象
+
+Bug 8 修复后，在文档里连续粘贴多行句子，然后把光标移进其中一行已提交的
+`这三个bug好像`，要等大约 3 秒事件才会重新出现；在那之前左右移动光标
+完全没有反应。用户疑问：是否必须等 3 秒才生效。
+
+### 根因
+
+Bug 6–8 的 `recent_text_edit` 由**任意**行文本变化或文档长度变化刷新：
+
+- 粘贴整句、提交中文、删除字符都会刷新窗口，连续编辑时窗口被不断延长；
+- 源文本早已是已提交内容，却被当成“可能仍在组合”。
+
+另外，英文输入法模式下不可能存在拼音组合，却同样被这条规则抑制，
+导致英文输入后 3 秒内移动光标也没有事件。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs`：
+
+- 新增 `looks_like_pinyin_edit`：只有行变化片段**只由小写字母/撇号组成**时
+  （拼音增长、组合内修订、组合内退格）才刷新
+  `RECENT_PINYIN_EDIT_WINDOW`（3 秒）。粘贴含汉字的文本、CJK 提交、
+  普通编辑都不再延长窗口。
+- 分类器增加输入法模式门：`ime_mode == English` 时不做组合抑制
+  （英文模式不可能在组合拼音）。
+- 回归测试：
+  - `detects_pinyin_typing_edits_only`
+  - `emits_caret_move_inside_run_when_ime_is_english`
+- 原 `ignores_transition_when_cursor_moves_inside_pinyin_composition`
+  补充 `ime_mode = Chinese`。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+129 项测试全部通过。粘贴/提交中文后已提交文本内移动光标立即触发；
+只有真正拼音编辑后的 3 秒窗口仍保护活组合。
+

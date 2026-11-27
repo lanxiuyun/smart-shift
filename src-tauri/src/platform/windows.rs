@@ -37,9 +37,11 @@ const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_YELLOW: &str = "\x1b[33m";
 const COLOR_CYAN: &str = "\x1b[36m";
 
-/// How long after a line-text change the caret is still treated as sitting in
-/// freshly typed text (live IME composition) rather than parked committed text.
-const RECENT_TEXT_EDIT_WINDOW: Duration = Duration::from_millis(3000);
+/// How long after a pinyin-style line edit the caret is still treated as sitting
+/// in live IME composition rather than parked committed text. Only edits whose
+/// changed span is lowercase ASCII / apostrophe refresh this window: pasting and
+/// committing CJK end the composition and must not delay normal caret handling.
+const RECENT_PINYIN_EDIT_WINDOW: Duration = Duration::from_millis(3000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppAdapter {
@@ -219,7 +221,7 @@ impl ForegroundWatcher {
         let mut last_snapshot: Option<ForegroundSnapshot> = None;
         let mut last_error: Option<String> = None;
         let mut suppressed_text_edit = false;
-        let mut last_text_edit_at: Option<Instant> = None;
+        let mut last_pinyin_edit_at: Option<Instant> = None;
         let mut was_paused = false;
 
         while !control.stop_requested() {
@@ -233,7 +235,7 @@ impl ForegroundWatcher {
                 last_snapshot = None;
                 last_error = None;
                 suppressed_text_edit = false;
-                last_text_edit_at = None;
+                last_pinyin_edit_at = None;
                 was_paused = false;
             }
 
@@ -264,29 +266,26 @@ impl ForegroundWatcher {
                         }
                     }
 
-                    // Track when the visible line was last edited in this window.
-                    // RichEdit exposes the live composition string, so a caret move
-                    // inside a pinyin block is only distinguishable from parked
-                    // committed text by how recently the text changed.
-                    let same_window = last_snapshot.as_ref().is_some_and(|previous| {
-                        previous.foreground_hwnd == snapshot.foreground_hwnd
-                            && previous.focus_hwnd == snapshot.focus_hwnd
-                    });
-                    let line_edited = same_window
-                        && last_snapshot.as_ref().is_some_and(|previous| {
-                            previous.text_snapshot.source == snapshot.text_snapshot.source
-                                && (previous.text_snapshot.line_text
-                                    != snapshot.text_snapshot.line_text
-                                    || previous.text_snapshot.document_len_utf16
-                                        != snapshot.text_snapshot.document_len_utf16)
-                        });
-                    if !same_window {
-                        last_text_edit_at = None;
-                    } else if line_edited {
-                        last_text_edit_at = Some(Instant::now());
-                    }
-                    let recent_text_edit = last_text_edit_at
-                        .is_some_and(|at| at.elapsed() <= RECENT_TEXT_EDIT_WINDOW);
+    // Track when the visible line was last edited by pinyin-style typing.
+    // RichEdit exposes the live composition string, so a caret move inside a
+    // pinyin block is only distinguishable from parked committed text by how
+    // recently that pinyin changed. Pastes and CJK commits do not count: they end
+    // the composition, so moving the caret afterwards must work immediately.
+    let same_window = last_snapshot.as_ref().is_some_and(|previous| {
+        previous.foreground_hwnd == snapshot.foreground_hwnd
+            && previous.focus_hwnd == snapshot.focus_hwnd
+    });
+    let pinyin_edited = same_window
+        && last_snapshot.as_ref().is_some_and(|previous| {
+            looks_like_pinyin_edit(&previous.text_snapshot, &snapshot.text_snapshot)
+        });
+    if !same_window {
+        last_pinyin_edit_at = None;
+    } else if pinyin_edited {
+        last_pinyin_edit_at = Some(Instant::now());
+    }
+    let recent_pinyin_edit = last_pinyin_edit_at
+        .is_some_and(|at| at.elapsed() <= RECENT_PINYIN_EDIT_WINDOW);
 
                     // Skip IME switching if the user is actively composing (pinyin input, etc.)
                     let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
@@ -301,7 +300,7 @@ impl ForegroundWatcher {
                         last_snapshot.as_ref(),
                         &snapshot,
                         suppressed_text_edit,
-                        recent_text_edit,
+                        recent_pinyin_edit,
                     );
                     if transition == SnapshotTransition::Emit {
                         print_snapshot(
@@ -430,16 +429,17 @@ fn classify_snapshot_transition_with_state(
     classify_snapshot_transition(previous, current, suppressed_text_edit, false)
 }
 
-/// `recent_text_edit` is true when the line text changed within
-/// `RECENT_TEXT_EDIT_WINDOW`, i.e. the caret sits in freshly typed text rather
-/// than in text that has been parked for a while. RichEdit controls expose the
-/// live IME composition string in their text buffer, so a caret moved inside a
-/// pinyin block is only distinguishable from parked committed text by recency.
+/// `recent_pinyin_edit` is true when the line text changed by pinyin-style
+/// typing within `RECENT_PINYIN_EDIT_WINDOW`, i.e. the caret sits in live IME
+/// composition rather than in text that has been parked for a while. RichEdit
+/// controls expose the composition string in their text buffer, so a caret moved
+/// inside a pinyin block is only distinguishable from parked committed text by
+/// how recently that pinyin itself changed.
 fn classify_snapshot_transition(
     previous: Option<&ForegroundSnapshot>,
     current: &ForegroundSnapshot,
     suppressed_text_edit: bool,
-    recent_text_edit: bool,
+    recent_pinyin_edit: bool,
 ) -> SnapshotTransition {
     let Some(previous) = previous else {
         return SnapshotTransition::Emit;
@@ -572,7 +572,10 @@ fn classify_snapshot_transition(
         // punctuation, emoji). This replaces the old unconditional CJK-adjacency
         // heuristic, which swallowed deliberate cursor moves inside committed
         // mixed lines (e.g. "这三个bug好像").
-        if recent_text_edit
+        // IME composition only exists while the IME is in Chinese mode; in English
+        // mode the same lowercase text is committed input, so moves must emit.
+        if recent_pinyin_edit
+            && current.ime_mode != Some(InputMode::English)
             && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
                 .is_some()
         {
@@ -763,6 +766,46 @@ fn looks_like_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool 
     previous.line_cursor_chars == common_prefix_len + removed_len
         || previous.line_cursor_chars == common_prefix_len
         || previous.selection_start_utf16 != previous.selection_end_utf16
+}
+
+/// True when the line change is confined to lowercase ASCII / apostrophe
+/// characters: pinyin typing, composition revision, or backspace inside the
+/// composition. Pastes and CJK commits do not count, so they end the live
+/// composition window instead of extending it.
+fn looks_like_pinyin_edit(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
+    if previous.line_index != current.line_index || previous.line_text == current.line_text {
+        return false;
+    }
+
+    let prev_chars: Vec<char> = previous.line_text.chars().collect();
+    let curr_chars: Vec<char> = current.line_text.chars().collect();
+
+    let common_prefix_len = prev_chars
+        .iter()
+        .zip(curr_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (prev_chars.len() - common_prefix_len).min(curr_chars.len() - common_prefix_len);
+    let common_suffix_len = if max_suffix > 0 {
+        prev_chars[prev_chars.len() - max_suffix..]
+            .iter()
+            .zip(curr_chars[curr_chars.len() - max_suffix..].iter())
+            .rev()
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        0
+    };
+
+    let prev_changed = &prev_chars[common_prefix_len..prev_chars.len() - common_suffix_len];
+    let curr_changed = &curr_chars[common_prefix_len..curr_chars.len() - common_suffix_len];
+    if prev_changed.is_empty() && curr_changed.is_empty() {
+        return false;
+    }
+
+    let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
+    prev_changed.iter().all(|&ch| is_pinyin_char(ch))
+        && curr_changed.iter().all(|&ch| is_pinyin_char(ch))
 }
 
 /// Detect if the line text change looks like IME composition (pinyin input)
@@ -3691,6 +3734,7 @@ mod tests {
         previous.text_snapshot.line_cursor_utf16 = 4;
         previous.text_snapshot.selection_start_utf16 = 4;
         previous.text_snapshot.selection_end_utf16 = 4;
+        previous.ime_mode = Some(InputMode::Chinese);
 
         let mut current = snapshot("变成ces中文");
         current.text_snapshot.source = "vscode_extension";
@@ -3698,10 +3742,61 @@ mod tests {
         current.text_snapshot.line_cursor_utf16 = 5;
         current.text_snapshot.selection_start_utf16 = 5;
         current.text_snapshot.selection_end_utf16 = 5;
+        current.ime_mode = Some(InputMode::Chinese);
 
         assert_eq!(
             super::classify_snapshot_transition(Some(&previous), &current, false, true),
             super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn detects_pinyin_typing_edits_only() {
+        let text = |line: &str| snapshot(line).text_snapshot;
+        // Pinyin growth and backspace inside the composition count as live pinyin.
+        assert!(super::looks_like_pinyin_edit(
+            &text("变成中文"),
+            &text("变成ces中文")
+        ));
+        assert!(super::looks_like_pinyin_edit(
+            &text("变成ces中文"),
+            &text("变成ce中文")
+        ));
+        // A CJK commit ends the composition.
+        assert!(!super::looks_like_pinyin_edit(
+            &text("变成ces中文"),
+            &text("变成测试中文")
+        ));
+        // Pasting ordinary text (with CJK) must not extend the window.
+        assert!(!super::looks_like_pinyin_edit(
+            &text(""),
+            &text("嗯，这三个bug好像都修好了。")
+        ));
+        assert!(!super::looks_like_pinyin_edit(
+            &text("abc"),
+            &text("abc")
+        ));
+    }
+
+    #[test]
+    fn emits_caret_move_inside_run_when_ime_is_english() {
+        // English mode cannot be composing pinyin, so recency must not suppress.
+        let mut previous = snapshot("嗯，这三个bug好像都修好了。");
+        previous.text_snapshot.line_cursor_chars = 6;
+        previous.text_snapshot.line_cursor_utf16 = 6;
+        previous.text_snapshot.selection_start_utf16 = 66;
+        previous.text_snapshot.selection_end_utf16 = 66;
+        previous.ime_mode = Some(InputMode::English);
+
+        let mut current = previous.clone();
+        current.text_snapshot.line_cursor_chars = 7;
+        current.text_snapshot.line_cursor_utf16 = 7;
+        current.text_snapshot.selection_start_utf16 = 67;
+        current.text_snapshot.selection_end_utf16 = 67;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Emit
         );
     }
 
