@@ -430,6 +430,17 @@ fn classify_snapshot_transition_with_state(
             return SnapshotTransition::SuppressedTextEdit;
         }
 
+        // The ChatGPT/Codex composer exposes its placeholder as a text line while
+        // empty. Typing the first character replaces that line and also shifts the
+        // reported line index, which would otherwise look like a line relocation.
+        // A caret that ends up at the end of replaced text is an edit at the caret,
+        // not a move to another line.
+        if previous_text.line_text != current_text.line_text
+            && caret_at_line_end(current_text)
+        {
+            return SnapshotTransition::Ignore;
+        }
+
         if previous_text.line_index != current_text.line_index
             && (cursor_changed || caret_changed)
         {
@@ -465,9 +476,19 @@ fn classify_snapshot_transition_with_state(
             return SnapshotTransition::Ignore;
         }
 
-        return if looks_like_blank_line_input_edit(previous_text, current_text) {
-            SnapshotTransition::Ignore
-        } else if cursor_changed || caret_changed {
+        if looks_like_blank_line_input_edit(previous_text, current_text) {
+            return SnapshotTransition::Ignore;
+        }
+
+        // A text mutation on the same line is an edit (typing, IME composition
+        // preview, or a placeholder/tooltip replacing the line), never a cursor
+        // relocation. WebView2/Chromium keeps document_len constant in these
+        // cases, so the length checks above cannot classify them as edits.
+        if previous_text.line_index == current_text.line_index {
+            return SnapshotTransition::Ignore;
+        }
+
+        return if cursor_changed || caret_changed {
             SnapshotTransition::Emit
         } else {
             SnapshotTransition::Ignore
@@ -506,6 +527,10 @@ fn looks_like_text_edit(previous: &TextSnapshot, current: &TextSnapshot) -> bool
         current.selection_end_utf16 as isize - previous.selection_end_utf16 as isize;
 
     selection_start_delta == document_delta && selection_end_delta == document_delta
+}
+
+fn caret_at_line_end(snapshot: &TextSnapshot) -> bool {
+    snapshot.line_cursor_chars == snapshot.line_text.chars().count()
 }
 
 fn looks_like_newline_followup(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
@@ -2734,6 +2759,7 @@ mod tests {
     fn emits_for_wrapped_line_move_when_document_length_is_unchanged() {
         let previous = snapshot("wrapped line segment a");
         let mut current = snapshot("wrapped line segment b");
+        current.text_snapshot.line_index = 1;
         current.text_snapshot.selection_start_utf16 = 124;
         current.text_snapshot.selection_end_utf16 = 124;
         current.text_snapshot.line_cursor_utf16 = 54;
@@ -2780,6 +2806,123 @@ mod tests {
         current.text_snapshot.line_cursor_chars = 1;
         current.caret_left = 20;
         current.caret_right = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_replaced_by_pinyin_preview_on_same_line() {
+        // Codex/WebView2 keeps document_len constant while the composer swaps
+        // between its placeholder and the pinyin preview "c".
+        let mut previous = uia_snapshot("和 Codex 一起工作");
+        previous.text_snapshot.document_len_utf16 = 11;
+
+        let mut current = uia_snapshot("c");
+        current.text_snapshot.document_len_utf16 = 11;
+        current.text_snapshot.selection_start_utf16 = 1;
+        current.text_snapshot.selection_end_utf16 = 1;
+        current.text_snapshot.line_cursor_utf16 = 1;
+        current.text_snapshot.line_cursor_chars = 1;
+        current.caret_left = 20;
+        current.caret_right = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_restored_after_pinyin_preview() {
+        let mut previous = uia_snapshot("c");
+        previous.text_snapshot.document_len_utf16 = 11;
+        previous.text_snapshot.selection_start_utf16 = 1;
+        previous.text_snapshot.selection_end_utf16 = 1;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.caret_left = 20;
+        previous.caret_right = 21;
+
+        let mut current = uia_snapshot("和 Codex 一起工作");
+        current.text_snapshot.document_len_utf16 = 11;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_replaced_by_first_typed_character() {
+        // Reported by the ChatGPT/Codex composer: the placeholder is a separate
+        // text line (line 1, caret at its end), and typing "c" replaces it while
+        // the reported line index moves back to 0.
+        let mut previous = uia_snapshot("和 Codex 一起工作");
+        previous.text_snapshot.document_len_utf16 = 13;
+        previous.text_snapshot.selection_start_utf16 = 12;
+        previous.text_snapshot.selection_end_utf16 = 12;
+        previous.text_snapshot.line_index = 1;
+        previous.text_snapshot.line_cursor_utf16 = 12;
+        previous.text_snapshot.line_cursor_chars = 12;
+
+        let mut current = uia_snapshot("c");
+        current.text_snapshot.document_len_utf16 = 1;
+        current.text_snapshot.selection_start_utf16 = 1;
+        current.text_snapshot.selection_end_utf16 = 1;
+        current.text_snapshot.line_index = 0;
+        current.text_snapshot.line_cursor_utf16 = 1;
+        current.text_snapshot.line_cursor_chars = 1;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_reappearing_after_text_cleared_at_caret() {
+        let mut previous = uia_snapshot("c");
+        previous.text_snapshot.document_len_utf16 = 1;
+        previous.text_snapshot.selection_start_utf16 = 1;
+        previous.text_snapshot.selection_end_utf16 = 1;
+        previous.text_snapshot.line_index = 0;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+
+        let mut current = uia_snapshot("和 Codex 一起工作");
+        current.text_snapshot.document_len_utf16 = 13;
+        current.text_snapshot.selection_start_utf16 = 12;
+        current.text_snapshot.selection_end_utf16 = 12;
+        current.text_snapshot.line_index = 1;
+        current.text_snapshot.line_cursor_utf16 = 12;
+        current.text_snapshot.line_cursor_chars = 12;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_replaced_when_caret_was_at_placeholder_start() {
+        let mut previous = uia_snapshot("和 Codex 一起工作");
+        previous.text_snapshot.document_len_utf16 = 13;
+        previous.text_snapshot.selection_start_utf16 = 0;
+        previous.text_snapshot.selection_end_utf16 = 0;
+        previous.text_snapshot.line_index = 1;
+        previous.text_snapshot.line_cursor_utf16 = 0;
+        previous.text_snapshot.line_cursor_chars = 0;
+
+        let mut current = uia_snapshot("c");
+        current.text_snapshot.document_len_utf16 = 1;
+        current.text_snapshot.selection_start_utf16 = 1;
+        current.text_snapshot.selection_end_utf16 = 1;
+        current.text_snapshot.line_index = 0;
+        current.text_snapshot.line_cursor_utf16 = 1;
+        current.text_snapshot.line_cursor_chars = 1;
 
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
