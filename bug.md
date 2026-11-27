@@ -77,3 +77,53 @@ cd src-tauri && cargo test
 
 同类问题还可能出现在其他把占位符暴露为 UIA 文本的 WebView2/Electron 应用中。
 核心原则：**文本变化不是光标跳转，编辑动作永远不触发输入法切换。**
+
+---
+
+## Bug 2：记事本 RichEdit 行文本丢失首字符，光标判定错位一格
+
+**日期**：2026-11-27
+
+### 现象
+
+在 Windows 记事本（`Notepad.exe`，`RichEditD2DPT` 控件，`win32_edit` 文本来源）中，
+光标放在 `Mixed line: |这里是中文` 的空格处时，smart-shift 判定为中文并切到中文输入法，
+预期应为英文；日志中的行文本也明显异常：
+
+```
+Line     "ixed line: 这里是中文 and English in the same line."
+         cursor_utf16=11  cursor_chars=11
+```
+
+真实行是 `Mixed line: 这里是中文 and English in the same line.`，首字母 `M` 丢失，
+于是光标相对行首的偏移整体左移一位：本该读到空格/中文边界的位置，读到了后一个汉字。
+
+### 根因
+
+`edit_get_line` 使用 `EM_GETLINE` 读取行文本时，跳过了缓冲区第一个 `u16`：
+
+```rust
+Some(buffer[1..1 + copied].to_vec())
+```
+
+但 `EM_GETLINE` 的约定是：调用前把缓冲区第一个 word 设为最大长度，
+**返回时该 word 会被复制的行文本覆盖**（MSDN: "The size in the first word is
+overwritten by the copied line"）。文本实际从 `buffer[0]` 开始，
+所以上面的写法丢掉了行首字符，并在末尾多读了一个未定义字符。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs`：
+
+- 新增 `edit_line_text_from_buffer`，按 `buffer[..copied]` 取完整行文本。
+- `edit_get_line` 改为调用该函数。
+- 新增回归测试 `edit_line_buffer_keeps_first_character`，验证 `Mixed line: ...`
+  首字符不会丢失。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+110 项测试全部通过。修复后记事本中同一位置会读到真实字符（空格），按紧邻优先规则判定为英文。

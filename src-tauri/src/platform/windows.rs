@@ -2293,7 +2293,7 @@ fn edit_line_length(hwnd: HWND, char_index_utf16: usize) -> Option<usize> {
 
 fn edit_get_line(hwnd: HWND, line_index: usize, line_len_utf16: usize) -> Option<Vec<u16>> {
     let mut buffer = vec![0u16; line_len_utf16.saturating_add(1)];
-    let max_len = u16::try_from(buffer.len().saturating_sub(1)).ok()?;
+    let max_len = u16::try_from(line_len_utf16).ok()?;
     buffer[0] = max_len;
 
     let copied =
@@ -2302,12 +2302,16 @@ fn edit_get_line(hwnd: HWND, line_index: usize, line_len_utf16: usize) -> Option
         return None;
     }
 
-    let copied = copied as usize;
-    if copied > buffer.len().saturating_sub(1) {
+    edit_line_text_from_buffer(&buffer, copied as usize)
+}
+
+fn edit_line_text_from_buffer(buffer: &[u16], copied: usize) -> Option<Vec<u16>> {
+    // EM_GETLINE overwrites the length word at buffer[0] with the copied line.
+    if copied > buffer.len() {
         return None;
     }
 
-    Some(buffer[1..1 + copied].to_vec())
+    Some(buffer[..copied].to_vec())
 }
 
 fn utf16_units_to_char_index(utf16_slice: &[u16], utf16_units: usize) -> Option<usize> {
@@ -2474,13 +2478,14 @@ const GCS_COMPSTR: Dword = 0x0008;
 #[cfg(test)]
 mod tests {
     use super::{
-        app_adapter_for_context, extract_line_from_document, ime_conversion_status_for_mode,
-        ime_open_status_for_mode, input_mode_from_conversion_status, input_mode_from_open_status,
-        is_self_process, logical_line_at_char_offset, looks_like_ime_composition,
-        maybe_switch_watcher_mode, normalize_uia_text_for_adapter, resolve_ime_target_hwnd,
-        self_process_name, truncate_chars, utf16_len_of_char_prefix, utf16_units_to_char_index,
-        AppAdapter, ForegroundSnapshot, TextReadAttempt, TextSnapshot, TrayRuntimeControl,
-        WatcherSwitchOutcome, Wparam, IME_CMODE_NATIVE, WM_LBUTTONUP, WM_RBUTTONUP,
+        app_adapter_for_context, edit_line_text_from_buffer, extract_line_from_document,
+        ime_conversion_status_for_mode, ime_open_status_for_mode, input_mode_from_conversion_status,
+        input_mode_from_open_status, is_self_process, logical_line_at_char_offset,
+        looks_like_ime_composition, maybe_switch_watcher_mode, normalize_uia_text_for_adapter,
+        resolve_ime_target_hwnd, self_process_name, truncate_chars, utf16_len_of_char_prefix,
+        utf16_units_to_char_index, AppAdapter, ForegroundSnapshot, TextReadAttempt, TextSnapshot,
+        TrayRuntimeControl, WatcherSwitchOutcome, Wparam, IME_CMODE_NATIVE, WM_LBUTTONUP,
+        WM_RBUTTONUP,
     };
     use crate::ime::InputMode;
     use std::ptr::null_mut;
@@ -2599,6 +2604,20 @@ mod tests {
     fn truncate_chars_handles_cjk_boundaries() {
         assert_eq!(truncate_chars("今天abc", 2), "今天");
         assert_eq!(truncate_chars("abc", 10), "abc");
+    }
+
+    #[test]
+    fn edit_line_buffer_keeps_first_character() {
+        // EM_GETLINE overwrites the length word at buffer[0] with the copied
+        // line, so the text starts at offset 0 (MSDN: "The size in the first
+        // word is overwritten by the copied line").
+        let text = "Mixed line: 这里是中文 and English in the same line.";
+        let mut buffer: Vec<u16> = text.encode_utf16().collect();
+        let copied = buffer.len();
+        buffer.push(0);
+
+        let line = edit_line_text_from_buffer(&buffer, copied).unwrap();
+        assert_eq!(String::from_utf16_lossy(&line), text);
     }
 
     #[test]
