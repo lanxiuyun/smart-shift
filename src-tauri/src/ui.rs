@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const MENU_OPEN: &str = "smart-shift-open";
 const MENU_TOGGLE: &str = "smart-shift-toggle";
@@ -208,14 +208,16 @@ impl SmartShiftApp {
         self.shared.request_repaint();
     }
 
-    fn handle_menu_events(&mut self, context: &egui::Context) {
+    fn open_panel(&mut self, context: &egui::Context) {
+        self.refresh_runtime();
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn handle_tray_events(&mut self, context: &egui::Context) {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id.0.as_str() {
-                MENU_OPEN => {
-                    self.refresh_runtime();
-                    context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    context.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
+                MENU_OPEN => self.open_panel(context),
                 MENU_TOGGLE => {
                     self.shared.watcher_control.toggle_paused();
                 }
@@ -225,6 +227,17 @@ impl SmartShiftApp {
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 _ => {}
+            }
+        }
+
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                self.open_panel(context);
             }
         }
     }
@@ -438,7 +451,7 @@ impl eframe::App for SmartShiftApp {
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
-        self.handle_menu_events(context);
+        self.handle_tray_events(context);
 
         if context.input(|input| input.viewport().close_requested()) {
             if self.shared.quit_requested.load(Ordering::Relaxed) || self.tray.is_none() {
@@ -719,6 +732,7 @@ fn create_tray(language: Language) -> Result<(TrayIcon, TrayMenu), String> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip(texts.tray_tooltip)
         .with_icon(icon)
         .build()
