@@ -127,3 +127,45 @@ cd src-tauri && cargo test
 ```
 
 110 项测试全部通过。修复后记事本中同一位置会读到真实字符（空格），按紧邻优先规则判定为英文。
+
+---
+
+## Bug 3：混合中英文行内移动光标不触发事件
+
+**日期**：2026-11-27
+
+### 现象
+
+在记事本中对已提交的混合行（例如 `ceecece 测测测cece测`、`cececece 测测测cece测`）
+移动光标时，watcher 不产生任何事件，输入法不会随光标位置切换；
+而同样的操作在纯中文行 `空行上面是英文，下面是中文。` 上正常。
+
+### 根因
+
+`looks_like_active_pinyin_composition` 会扫描**整行**：只要行内任意位置存在
+“小写 ASCII 紧挨汉字”（例如 `测cece测`），就认为处于拼音组合中，
+于是同一行内的所有光标移动都被 `Ignore`。
+
+`ceecece 测测测cece测` 是已经提交的普通文本，并不是拼音组合；
+而且 `win32_edit`（记事本/RichEdit）的文本缓冲区本来就不包含 IME 组合串，
+这个兜底逻辑不应该作用于原生编辑控件。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs`：
+
+- `looks_like_active_pinyin_composition` 只检查**光标所在/紧邻的小写 ASCII 词块**，
+  并要求该词块左右紧邻汉字；不再扫描整行。
+- 对 `win32_edit` 来源跳过该兜底判定（原生控件不会把组合串写进文本）。
+- 新增测试：
+  - `rejects_active_pinyin_when_caret_is_outside_ascii_run`
+  - `emits_cursor_move_inside_committed_mixed_line`
+  - `emits_cursor_move_inside_committed_latin_run_next_to_cjk`
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+113 项测试全部通过。混合行内移动光标会正常触发分类事件。

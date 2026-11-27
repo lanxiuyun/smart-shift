@@ -498,8 +498,12 @@ fn classify_snapshot_transition_with_state(
     if cursor_changed || caret_changed {
         // Safety net: if the current line contains an active pinyin composition,
         // suppress switching even when only the cursor moved (e.g. Microsoft Pinyin
-        // preview shifts cursor without changing line_text).
-        if looks_like_active_pinyin_composition(current_text) {
+        // preview shifts cursor without changing line_text). Native edit controls
+        // never expose IME composition through their text buffer, so only apply
+        // this fallback to sources that read composed text.
+        if current_text.source != "win32_edit"
+            && looks_like_active_pinyin_composition(current_text)
+        {
             return SnapshotTransition::Ignore;
         }
 
@@ -728,27 +732,30 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-/// Detect if the current line text itself looks like it contains an active
-/// pinyin composition block (lowercase ASCII surrounded by CJK characters).
+/// Detect if the text around the caret looks like an active pinyin composition
+/// block (lowercase ASCII surrounded by CJK characters).
 /// This is used as a fallback when the VS Code extension reports composing=false
 /// but the line text clearly still contains unfinished pinyin.
 fn looks_like_active_pinyin_composition(snapshot: &TextSnapshot) -> bool {
     let chars: Vec<char> = snapshot.line_text.chars().collect();
-    if chars.is_empty() {
+    let cursor = snapshot.line_cursor_chars.min(chars.len());
+
+    let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
+
+    let mut start = cursor;
+    while start > 0 && is_pinyin_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = cursor;
+    while end < chars.len() && is_pinyin_char(chars[end]) {
+        end += 1;
+    }
+
+    if start == end {
         return false;
     }
 
-    for i in 0..chars.len() {
-        if chars[i].is_ascii_lowercase() {
-            let prev_is_cjk = i > 0 && is_cjk(chars[i - 1]);
-            let next_is_cjk = i + 1 < chars.len() && is_cjk(chars[i + 1]);
-            if prev_is_cjk || next_is_cjk {
-                return true;
-            }
-        }
-    }
-
-    false
+    (start > 0 && is_cjk(chars[start - 1])) || (end < chars.len() && is_cjk(chars[end]))
 }
 
 fn is_weak_signal_line(snapshot: &TextSnapshot) -> bool {
@@ -3524,12 +3531,14 @@ mod tests {
     fn ignores_transition_when_cursor_moves_inside_pinyin_composition() {
         // Cursor moves inside a pinyin block without line_text changing.
         let mut previous = snapshot("变成ces中文");
+        previous.text_snapshot.source = "vscode_extension";
         previous.text_snapshot.line_cursor_chars = 4;
         previous.text_snapshot.line_cursor_utf16 = 4;
         previous.text_snapshot.selection_start_utf16 = 4;
         previous.text_snapshot.selection_end_utf16 = 4;
 
         let mut current = snapshot("变成ces中文");
+        current.text_snapshot.source = "vscode_extension";
         current.text_snapshot.line_cursor_chars = 5;
         current.text_snapshot.line_cursor_utf16 = 5;
         current.text_snapshot.selection_start_utf16 = 5;
@@ -3538,6 +3547,54 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn emits_cursor_move_inside_committed_mixed_line() {
+        // Notepad (win32_edit) with a committed mixed line: moving the caret in
+        // the leading ASCII token must still emit and re-classify.
+        let mut previous = snapshot("ceecece 测测测cece测");
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+
+        let mut current = snapshot("ceecece 测测测cece测");
+        current.text_snapshot.line_cursor_chars = 6;
+        current.text_snapshot.line_cursor_utf16 = 6;
+        current.text_snapshot.selection_start_utf16 = 6;
+        current.text_snapshot.selection_end_utf16 = 6;
+        current.caret_left = 20;
+        current.caret_right = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn emits_cursor_move_inside_committed_latin_run_next_to_cjk() {
+        // Native edit controls never expose IME composition in their text, so a
+        // committed "测测测cece测" line must not be treated as composing.
+        let mut previous = snapshot("测测测cece测");
+        previous.text_snapshot.line_cursor_chars = 5;
+        previous.text_snapshot.line_cursor_utf16 = 5;
+        previous.text_snapshot.selection_start_utf16 = 5;
+        previous.text_snapshot.selection_end_utf16 = 5;
+
+        let mut current = snapshot("测测测cece测");
+        current.text_snapshot.line_cursor_chars = 6;
+        current.text_snapshot.line_cursor_utf16 = 6;
+        current.text_snapshot.selection_start_utf16 = 6;
+        current.text_snapshot.selection_end_utf16 = 6;
+        current.caret_left = 20;
+        current.caret_right = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
         );
     }
 
@@ -3662,12 +3719,28 @@ mod tests {
             selection_start_utf16: 0,
             selection_end_utf16: 0,
             line_index: 0,
-            line_cursor_utf16: 0,
-            line_cursor_chars: 0,
+            line_cursor_utf16: 4,
+            line_cursor_chars: 4,
             line_text: "中文ces中文".to_string(),
             attempts: Vec::new(),
         };
         assert!(super::looks_like_active_pinyin_composition(&snapshot));
+    }
+
+    #[test]
+    fn rejects_active_pinyin_when_caret_is_outside_ascii_run() {
+        let snapshot = TextSnapshot {
+            source: "test",
+            document_len_utf16: 17,
+            selection_start_utf16: 0,
+            selection_end_utf16: 0,
+            line_index: 0,
+            line_cursor_utf16: 6,
+            line_cursor_chars: 6,
+            line_text: "ceecece 测测测cece测".to_string(),
+            attempts: Vec::new(),
+        };
+        assert!(!super::looks_like_active_pinyin_composition(&snapshot));
     }
 
     #[test]
