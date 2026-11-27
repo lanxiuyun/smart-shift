@@ -170,10 +170,15 @@ All application commands run from `src-tauri/`.
 From the repository root, the same commands are available through pnpm:
 
 ```bash
-pnpm dev      # cargo run --manifest-path src-tauri/Cargo.toml -- --show
-pnpm build    # cargo build --release --manifest-path src-tauri/Cargo.toml
-pnpm test     # cargo test --manifest-path src-tauri/Cargo.toml
+pnpm dev   # cargo watch: rebuild and relaunch the dev instance on Rust source changes
+pnpm build # cargo build --release --manifest-path src-tauri/Cargo.toml
+pnpm test  # cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+`pnpm dev` requires cargo-watch (`cargo install cargo-watch`). It watches `src-tauri/src`,
+`Cargo.toml`, and `build.rs`, kills the previous `smart-shift.exe`, rebuilds, and relaunches
+`--show`; a failed build leaves the watcher running. For a one-off run without the watcher,
+use `cargo run --manifest-path src-tauri/Cargo.toml -- --show`.
 
 No `pnpm install` is required for these root scripts.
 

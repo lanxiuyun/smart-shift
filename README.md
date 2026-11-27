@@ -25,10 +25,12 @@ Windows 输入法自动切换工具：光标进入中文段落时切到中文，
 
 ```bash
 # 仓库根目录
-pnpm dev      # 打开算法验收页，等同 cargo run -- --show
-pnpm build    # 发布构建
-pnpm test     # Rust 测试
+pnpm dev   # 监听 Rust 改动，自动重编译并重启开发实例
+pnpm build # 发布构建
+pnpm test  # Rust 测试
 ```
+
+`pnpm dev` 需要先安装 cargo-watch：`cargo install cargo-watch`。改动 `src-tauri/src`、`Cargo.toml` 或 `build.rs` 后会停掉旧实例、增量编译并重新打开开发面板（约 6～10 秒），编译失败时保持监听，下次改对后自动启动。
 
 也可以直接使用 cargo：
 

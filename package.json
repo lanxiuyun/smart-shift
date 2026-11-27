@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "cargo run --manifest-path src-tauri/Cargo.toml -- --show",
+    "dev": "cargo watch -C src-tauri -w src -w Cargo.toml -w build.rs -s ..\\scripts\\dev-run.cmd",
     "build": "cargo build --release --manifest-path src-tauri/Cargo.toml",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml"
   }
