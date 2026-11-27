@@ -169,3 +169,176 @@ cd src-tauri && cargo test
 ```
 
 113 项测试全部通过。混合行内移动光标会正常触发分类事件。
+
+---
+
+## Bug 4：连续输入中文时概率性误切英文（caret 矩形滞后）
+
+**日期**：2026-11-27
+
+### 现象
+
+在记事本里连续输入中文时，有概率突然切成英文，正在组合的拼音（如 `z'z'z`）
+被直接提交为普通文本。复现与光标位置有关：把光标放到中文行中间、
+输入 `z'z'z'z'z'z` 后停下，约一半概率在停止输入的瞬间被切成英文。
+
+日志特征（console）：
+
+```
+Line     "中中中中z'z'z中"
+IME      current=chinese  target=english
+Switch   applied  reason=mode_changed  after=english
+```
+
+### 根因
+
+逐轮快照 trace 抓到的误切现场（记事本 `RichEditD2DPT` + 微软拼音）：
+
+```
+prev: line="z'z'z'z'z'z中中中中中" cursor=11 sel=(546,546) doc=578 caret=[85,668,86,692]
+cur:  line="z'z'z'z'z'z中中中中中" cursor=11 sel=(546,546) doc=578 caret=[99,668,100,692]
+transition = Emit
+```
+
+1. 记事本的 RichEdit 会把 TSF 组合串写进文本缓冲区，所以 `win32_edit`
+   读到的行文本里带着未提交的 `z'z'z`；但 `ImmGetCompositionStringW`
+   （`GCS_COMPSTR`）在该 TSF 组合下返回空，`is_ime_composing()` 全程为 false。
+2. 组合串增长的轮次被 `looks_like_text_edit` 正确判为 `SuppressedTextEdit`。
+3. 组合更新时 `GetGUIThreadInfo` 的 caret 矩形**比文本滞后一轮**：文本先增长，
+   下一轮 caret 矩形才追上。这一轮文本偏移、选区、行号全部没变，只有
+   `caret_changed` 为 true，被当成光标跳转而 `Emit`；随后按光标左侧的 `z`
+   分类为英文并切换，切换导致拼音被原样提交。
+4. 概率性来源：只有轮询相位恰好落在“文本已更新、caret 矩形未更新”时才触发。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs` 的 `classify_snapshot_transition`：
+
+- caret 矩形不再作为光标跳转信号，删除 `caret_changed`；跳转判定只看文本偏移、
+  选区与行号（`cursor_changed`）。文本位置完全没变时重新分类结果必然相同，
+  手动切换输入法本来也不应触发。
+- 文档长度变化分支同步收紧：行号变化或行文本不变且 `cursor_changed` 才 `Emit`。
+- 新增回归测试 `ignores_caret_rect_only_change_while_composing_pinyin`，
+  使用 trace 中的真实快照（doc_len=578、selection=(546,546)、cursor=11、
+  caret 从 85 变为 99）。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+125 项测试全部通过（修复前该回归测试为红）。记事本中连续输入中文、
+行中输入拼音不再误切；混合行内移动光标仍正常触发分类。
+
+---
+
+## Bug 5：记事本首行输入中文时误切英文（窗口标题随首行内容变化）
+
+**日期**：2026-11-27
+
+### 现象
+
+在记事本**未保存文档的第一行**输入中文时，每次按键都可能触发误切英文；
+同样的输入放在其他行不会。console：
+
+```
+Window   0x50D9C  process=Notepad.exe  title="*Mixed lineeeeeeeeee z这里是中文 and Engl - Notepad"
+Line     "Mixed lineeee:eeeeee z这里是中文 and English in the same line."
+Text     source=win32_edit  doc_len_utf16=526  selection=(22, 22)  cursor_chars=22
+```
+
+### 根因
+
+Windows 11 记事本会用未保存文档的**首行内容**作为窗口标题，且标题更新比正文
+滞后一轮。用 PowerShell 读取窗口标题与 RichEdit 首行文本确认两者一致。
+
+`classify_snapshot_transition` 最前面的 `foreground_title` 比较命中就直接
+`Emit`，绕过了后面所有打字 / IME 组合抑制：
+
+```
+prev: line="…:eee 这里是中文…" cursor=18 doc=522 title="…:eee 这里是中文 and Engl - Notepad"
+cur:  line="…:eee z这里是中文…" cursor=19 doc=523 title="…:eee z这里是中文 and Engli - Notepad"
+```
+
+正文只增加 1 个字符（本应 `SuppressedTextEdit`），但标题变化让它提前 `Emit`，
+随后按光标左侧的 `z` 分类为英文并切换。
+
+### 修复
+
+- 窗口标题不再参与最前面的“窗口切换”判定。
+- 新增 `title_switch`：只有「行文本被整体替换」且不像打字 / IME 组合 /
+  普通编辑 / 删除 / 空白行输入时，标题变化才视为切换标签或文档。
+- 标题单独变化（正文、选区、行号都没变，即标题滞后追平）→ `Ignore`。
+- 新增删除判定 `looks_like_deletion`（Backspace/Delete/删除选区），避免
+  在内容型标题窗口里删除字符被当成切换。
+- 回归测试：
+  - `ignores_title_change_while_typing_on_notepad_first_line`
+  - `ignores_title_only_change`
+  - `emits_title_change_when_visible_line_is_replaced`
+  - `ignores_title_change_while_deleting`
+
+### 验证
+
+125 项测试全部通过。记事本首行连续输入中文/拼音、删除字符不再误切；
+切换文档（可见行整体替换）仍会触发分类。
+
+---
+
+## Bug 6：拼音组合中按方向键误切英文（光标在组合串内移动）
+
+**日期**：2026-11-27
+
+### 现象
+
+输入拼音尚未上屏时按 `←`（或 `→`），输入法立刻切成英文，拼音被原样提交。
+与 Bug 4 不同，这次是**光标偏移真的变了**，不是 caret 矩形滞后。
+
+### 根因
+
+trace 现场：
+
+```
+prev: line="…eeeeee z这里是中文…" cursor=22 sel=(22,22) doc=596  ← 光标在组合末尾
+cur:  line 不变                 cursor=21 sel=(21,21) doc=596  ← 按 ← 进入组合内部
+transition = Emit
+```
+
+- 微软拼音在 RichEdit 中把组合串写进文本缓冲区，光标位于组合内部/边缘。
+- `looks_like_active_pinyin_composition` 本可识别该状态，但 Bug 3 之后对
+  `win32_edit` 来源跳过该兜底（当时假设“原生控件不会把组合串写进文本”，
+  对 RichEdit/TSF 输入并不成立）。
+- 纯文本上“活组合”与“已提交的 `测测测cece测`”完全同形，必须引入时间维度。
+
+### 修复
+
+- 分类器新增 `recent_text_edit`：同一窗口、同一来源下，行文本或文档长度在
+  `RECENT_TEXT_EDIT_WINDOW`（3 秒）内变化过。
+- `win32_edit` 来源的光标移动，只有 `recent_text_edit` 为 true 时才应用拼音
+  组合兜底；其他来源保持原行为。这样“刚输入的拼音”按组合处理，
+  “放置已久的已提交拉丁文本”仍正常触发切换。
+- 保留原 3 参数入口 `classify_snapshot_transition_with_state`（recent=false），
+  watcher 循环改调 4 参数版本。
+- 回归测试：
+  - `ignores_left_arrow_inside_freshly_typed_pinyin`
+  - `emits_left_arrow_inside_parked_committed_latin_run`
+
+### 权衡
+
+输入后 3 秒内把光标移到本行较早的拼音样文本块（如 `测测测cece测` 的 `cece`），
+不会触发切换；超过 3 秒恢复正常。这是区分“活组合”与“已提交文本”的代价。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+125 项测试全部通过。记事本实测：
+
+- 首行连续输入中文、行中输入 `z'z'z'z'z'z`、组合中按 `←`/`→` 均不再误切；
+- 已提交混合行内移动光标仍正常切换；
+- 打字、选词、换行不触发。
+
+排查用的临时逐轮 trace（`trace.on`/`trace.log`）已移除。
+

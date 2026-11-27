@@ -13,7 +13,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND as WinHwnd};
 
 use windows::Win32::System::Com::{
@@ -36,6 +36,10 @@ const COLOR_RED: &str = "\x1b[31m";
 const COLOR_GREEN: &str = "\x1b[32m";
 const COLOR_YELLOW: &str = "\x1b[33m";
 const COLOR_CYAN: &str = "\x1b[36m";
+
+/// How long after a line-text change the caret is still treated as sitting in
+/// freshly typed text (live IME composition) rather than parked committed text.
+const RECENT_TEXT_EDIT_WINDOW: Duration = Duration::from_millis(3000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppAdapter {
@@ -215,6 +219,7 @@ impl ForegroundWatcher {
         let mut last_snapshot: Option<ForegroundSnapshot> = None;
         let mut last_error: Option<String> = None;
         let mut suppressed_text_edit = false;
+        let mut last_text_edit_at: Option<Instant> = None;
         let mut was_paused = false;
 
         while !control.stop_requested() {
@@ -228,6 +233,7 @@ impl ForegroundWatcher {
                 last_snapshot = None;
                 last_error = None;
                 suppressed_text_edit = false;
+                last_text_edit_at = None;
                 was_paused = false;
             }
 
@@ -258,19 +264,44 @@ impl ForegroundWatcher {
                         }
                     }
 
+                    // Track when the visible line was last edited in this window.
+                    // RichEdit exposes the live composition string, so a caret move
+                    // inside a pinyin block is only distinguishable from parked
+                    // committed text by how recently the text changed.
+                    let same_window = last_snapshot.as_ref().is_some_and(|previous| {
+                        previous.foreground_hwnd == snapshot.foreground_hwnd
+                            && previous.focus_hwnd == snapshot.focus_hwnd
+                    });
+                    let line_edited = same_window
+                        && last_snapshot.as_ref().is_some_and(|previous| {
+                            previous.text_snapshot.source == snapshot.text_snapshot.source
+                                && (previous.text_snapshot.line_text
+                                    != snapshot.text_snapshot.line_text
+                                    || previous.text_snapshot.document_len_utf16
+                                        != snapshot.text_snapshot.document_len_utf16)
+                        });
+                    if !same_window {
+                        last_text_edit_at = None;
+                    } else if line_edited {
+                        last_text_edit_at = Some(Instant::now());
+                    }
+                    let recent_text_edit = last_text_edit_at
+                        .is_some_and(|at| at.elapsed() <= RECENT_TEXT_EDIT_WINDOW);
+
                     // Skip IME switching if the user is actively composing (pinyin input, etc.)
-                    if is_ime_composing(snapshot.focus_hwnd as HWND)
-                        || snapshot.text_snapshot.source == "vscode_extension_composing"
-                    {
+                    let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
+                        || snapshot.text_snapshot.source == "vscode_extension_composing";
+                    if composing {
                         last_snapshot = Some(snapshot);
                         thread::sleep(self.interval);
                         continue;
                     }
 
-                    let transition = classify_snapshot_transition_with_state(
+                    let transition = classify_snapshot_transition(
                         last_snapshot.as_ref(),
                         &snapshot,
                         suppressed_text_edit,
+                        recent_text_edit,
                     );
                     if transition == SnapshotTransition::Emit {
                         print_snapshot(
@@ -396,12 +427,25 @@ fn classify_snapshot_transition_with_state(
     current: &ForegroundSnapshot,
     suppressed_text_edit: bool,
 ) -> SnapshotTransition {
+    classify_snapshot_transition(previous, current, suppressed_text_edit, false)
+}
+
+/// `recent_text_edit` is true when the line text changed within
+/// `RECENT_TEXT_EDIT_WINDOW`, i.e. the caret sits in freshly typed text rather
+/// than in text that has been parked for a while. RichEdit controls expose the
+/// live IME composition string in their text buffer, so a caret moved inside a
+/// pinyin block is only distinguishable from parked committed text by recency.
+fn classify_snapshot_transition(
+    previous: Option<&ForegroundSnapshot>,
+    current: &ForegroundSnapshot,
+    suppressed_text_edit: bool,
+    recent_text_edit: bool,
+) -> SnapshotTransition {
     let Some(previous) = previous else {
         return SnapshotTransition::Emit;
     };
 
     if previous.foreground_hwnd != current.foreground_hwnd
-        || previous.foreground_title != current.foreground_title
         || previous.focus_hwnd != current.focus_hwnd
         || previous.focus_class != current.focus_class
     {
@@ -415,15 +459,23 @@ fn classify_snapshot_transition_with_state(
         || previous_text.line_index != current_text.line_index
         || previous_text.line_cursor_utf16 != current_text.line_cursor_utf16
         || previous_text.line_cursor_chars != current_text.line_cursor_chars;
-    let caret_changed = previous.caret_hwnd != current.caret_hwnd
-        || previous.caret_left != current.caret_left
-        || previous.caret_top != current.caret_top
-        || previous.caret_right != current.caret_right
-        || previous.caret_bottom != current.caret_bottom;
 
     if previous_text.source != current_text.source {
         return SnapshotTransition::Emit;
     }
+
+    // Window titles can be derived from document content and updated a poll later:
+    // Notepad names an unsaved document's first line after its text, so every
+    // keystroke on that line changes the title. A title change only signals a
+    // document switch when the visible line was replaced rather than edited in
+    // place; otherwise it must not re-classify the caret context.
+    let title_switch = previous.foreground_title != current.foreground_title
+        && previous_text.line_text != current_text.line_text
+        && !looks_like_typing(previous_text, current_text)
+        && !looks_like_ime_composition(previous_text, current_text)
+        && !looks_like_text_edit(previous_text, current_text)
+        && !looks_like_deletion(previous_text, current_text)
+        && !looks_like_blank_line_input_edit(previous_text, current_text);
 
     if previous_text.document_len_utf16 != current_text.document_len_utf16 {
         if whitespace_insertion_switches_mode(previous_text, current_text, current.ime_mode) {
@@ -432,6 +484,10 @@ fn classify_snapshot_transition_with_state(
 
         if looks_like_text_edit(previous_text, current_text) {
             return SnapshotTransition::SuppressedTextEdit;
+        }
+
+        if title_switch {
+            return SnapshotTransition::Emit;
         }
 
         // The ChatGPT/Codex composer exposes its placeholder as a text line while
@@ -445,18 +501,14 @@ fn classify_snapshot_transition_with_state(
             return SnapshotTransition::Ignore;
         }
 
-        if previous_text.line_index != current_text.line_index
-            && (cursor_changed || caret_changed)
-        {
+        if previous_text.line_index != current_text.line_index {
             return SnapshotTransition::Emit;
         }
 
         // Chromium UIA can report fluctuating document lengths due to ghost character
         // noise even when no actual edit occurred. If the line text is unchanged and
         // the cursor has moved, treat it as a genuine cursor relocation.
-        if previous_text.line_text == current_text.line_text
-            && (cursor_changed || caret_changed)
-        {
+        if previous_text.line_text == current_text.line_text && cursor_changed {
             return SnapshotTransition::Emit;
         }
 
@@ -488,6 +540,10 @@ fn classify_snapshot_transition_with_state(
             return SnapshotTransition::Ignore;
         }
 
+        if title_switch {
+            return SnapshotTransition::Emit;
+        }
+
         // A text mutation on the same line is an edit (typing, IME composition
         // preview, or a placeholder/tooltip replacing the line), never a cursor
         // relocation. WebView2/Chromium keeps document_len constant in these
@@ -496,21 +552,25 @@ fn classify_snapshot_transition_with_state(
             return SnapshotTransition::Ignore;
         }
 
-        return if cursor_changed || caret_changed {
+        return if cursor_changed {
             SnapshotTransition::Emit
         } else {
             SnapshotTransition::Ignore
         };
     }
 
-    if cursor_changed || caret_changed {
-        // Safety net: if the current line contains an active pinyin composition,
-        // suppress switching even when only the cursor moved (e.g. Microsoft Pinyin
-        // preview shifts cursor without changing line_text). Native edit controls
-        // never expose IME composition through their text buffer, so only apply
-        // this fallback to sources that read composed text.
-        if current_text.source != "win32_edit"
-            && looks_like_active_pinyin_composition(current_text)
+    // Only a text-position change is a relocation. The system caret rect from
+    // GetGUIThreadInfo lags behind IME composition updates; treating that
+    // catch-up as a cursor move re-classified live pinyin and switched to English.
+    if cursor_changed {
+        // Safety net: if the caret sits next to an active pinyin composition,
+        // suppress switching even when only the cursor moved (e.g. Microsoft
+        // Pinyin keeps the caret inside the composition and Left/Right moves it).
+        // RichEdit exposes the composition in its text buffer, but a committed
+        // mixed line looks identical there; recency separates freshly typed
+        // pinyin from parked committed text.
+        if looks_like_active_pinyin_composition(current_text)
+            && (current_text.source != "win32_edit" || recent_text_edit)
         {
             return SnapshotTransition::Ignore;
         }
@@ -657,6 +717,48 @@ fn looks_like_typing(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
     let suffix_matches = curr_chars[insert_pos + 1..] == prev_chars[insert_pos..];
 
     prefix_matches && suffix_matches
+}
+
+/// Detect if the line change looks like deleting a span at the caret
+/// (Backspace/Delete or removing a selection). Used to keep edits from being
+/// mistaken for document switches when the window title follows content.
+fn looks_like_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
+    if previous.line_index != current.line_index {
+        return false;
+    }
+
+    let prev_chars: Vec<char> = previous.line_text.chars().collect();
+    let curr_chars: Vec<char> = current.line_text.chars().collect();
+    if curr_chars.len() >= prev_chars.len() {
+        return false;
+    }
+
+    let common_prefix_len = prev_chars
+        .iter()
+        .zip(curr_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (prev_chars.len() - common_prefix_len).min(curr_chars.len() - common_prefix_len);
+    let common_suffix_len = if max_suffix > 0 {
+        prev_chars[prev_chars.len() - max_suffix..]
+            .iter()
+            .zip(curr_chars[curr_chars.len() - max_suffix..].iter())
+            .rev()
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        0
+    };
+
+    let removed_len = prev_chars.len() - common_prefix_len - common_suffix_len;
+    if removed_len == 0 {
+        return false;
+    }
+
+    // Backspace leaves the caret after the removed span, Delete leaves it before.
+    previous.line_cursor_chars == common_prefix_len + removed_len
+        || previous.line_cursor_chars == common_prefix_len
+        || previous.selection_start_utf16 != previous.selection_end_utf16
 }
 
 /// Detect if the line text change looks like IME composition (pinyin input)
@@ -3599,6 +3701,183 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_caret_rect_only_change_while_composing_pinyin() {
+        // Notepad/RichEdit + Microsoft Pinyin: the composition text grows first and
+        // GetGUIThreadInfo reports the caret rect one poll later. Text offsets,
+        // selection and line index are unchanged, so the caret rect catch-up is not
+        // a relocation; treating it as one classified the live pinyin as English
+        // and the switch committed "z'z'z" raw.
+        let mut previous = snapshot("z'z'z'z'z'z中中中中中");
+        previous.text_snapshot.document_len_utf16 = 578;
+        previous.text_snapshot.selection_start_utf16 = 546;
+        previous.text_snapshot.selection_end_utf16 = 546;
+        previous.text_snapshot.line_index = 27;
+        previous.text_snapshot.line_cursor_utf16 = 11;
+        previous.text_snapshot.line_cursor_chars = 11;
+        previous.caret_left = 85;
+        previous.caret_right = 86;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.caret_left = 99;
+        current.caret_right = 100;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_left_arrow_inside_freshly_typed_pinyin() {
+        // Notepad/RichEdit exposes the live composition "… z这里是中文…". Pressing
+        // Left moves the caret from the composition end into the run; the text is
+        // still being typed, so this must not re-classify to English.
+        let mut previous = snapshot("Mixed lineeee:eeeeee z这里是中文 and English in the same line.");
+        previous.text_snapshot.document_len_utf16 = 596;
+        previous.text_snapshot.selection_start_utf16 = 22;
+        previous.text_snapshot.selection_end_utf16 = 22;
+        previous.text_snapshot.line_cursor_utf16 = 22;
+        previous.text_snapshot.line_cursor_chars = 22;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 21;
+        current.text_snapshot.selection_end_utf16 = 21;
+        current.text_snapshot.line_cursor_utf16 = 21;
+        current.text_snapshot.line_cursor_chars = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn emits_left_arrow_inside_parked_committed_latin_run() {
+        // The same caret move on text that has been parked (no recent edit) is a
+        // real relocation inside a committed mixed line and must re-classify.
+        let mut previous = snapshot("Mixed lineeee:eeeeee z这里是中文 and English in the same line.");
+        previous.text_snapshot.document_len_utf16 = 596;
+        previous.text_snapshot.selection_start_utf16 = 22;
+        previous.text_snapshot.selection_end_utf16 = 22;
+        previous.text_snapshot.line_cursor_utf16 = 22;
+        previous.text_snapshot.line_cursor_chars = 22;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 21;
+        current.text_snapshot.selection_end_utf16 = 21;
+        current.text_snapshot.line_cursor_utf16 = 21;
+        current.text_snapshot.line_cursor_chars = 21;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn ignores_title_change_while_typing_on_notepad_first_line() {
+        // Windows 11 Notepad derives an unsaved document's title from its first
+        // line, so every keystroke there changes foreground_title. That change
+        // must not bypass typing suppression and re-classify live pinyin.
+        let mut previous = snapshot("Mixed lineeee:eee 这里是中文 and English in the same line.");
+        previous.foreground_title =
+            "Mixed lineeee:eee 这里是中文 and Engl - Notepad".to_string();
+        previous.text_snapshot.document_len_utf16 = 522;
+        previous.text_snapshot.selection_start_utf16 = 18;
+        previous.text_snapshot.selection_end_utf16 = 18;
+        previous.text_snapshot.line_cursor_utf16 = 18;
+        previous.text_snapshot.line_cursor_chars = 18;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("Mixed lineeee:eee z这里是中文 and English in the same line.");
+        current.foreground_title =
+            "Mixed lineeee:eee z这里是中文 and Engli - Notepad".to_string();
+        current.text_snapshot.document_len_utf16 = 523;
+        current.text_snapshot.selection_start_utf16 = 19;
+        current.text_snapshot.selection_end_utf16 = 19;
+        current.text_snapshot.line_cursor_utf16 = 19;
+        current.text_snapshot.line_cursor_chars = 19;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
+        );
+    }
+
+    #[test]
+    fn ignores_title_only_change() {
+        // The title update can arrive a poll after the edit; with text, selection
+        // and line unchanged it is not a relocation.
+        let mut previous = snapshot("中中中中中");
+        previous.foreground_title = "旧标题 - Notepad".to_string();
+        previous.text_snapshot.document_len_utf16 = 567;
+
+        let mut current = previous.clone();
+        current.foreground_title = "新标题 - Notepad".to_string();
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn emits_title_change_when_visible_line_is_replaced() {
+        // Switching to another tab/document changes the title and replaces the
+        // visible line; that is a real relocation, not an edit at the caret.
+        let mut previous = snapshot("const value = 42;");
+        previous.foreground_title = "a.ts - Notepad".to_string();
+        previous.text_snapshot.document_len_utf16 = 500;
+        previous.text_snapshot.selection_start_utf16 = 14;
+        previous.text_snapshot.selection_end_utf16 = 14;
+        previous.text_snapshot.line_cursor_utf16 = 14;
+        previous.text_snapshot.line_cursor_chars = 14;
+
+        let mut current = snapshot("中文第一行");
+        current.foreground_title = "b.md - Notepad".to_string();
+        current.text_snapshot.document_len_utf16 = 800;
+        current.text_snapshot.selection_start_utf16 = 5;
+        current.text_snapshot.selection_end_utf16 = 5;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn ignores_title_change_while_deleting() {
+        // Deleting a span in a content-titled Notepad document also changes the
+        // title; deletion must stay an edit.
+        let mut previous = snapshot("abc中文def");
+        previous.foreground_title = "abc中文def - Notepad".to_string();
+        previous.text_snapshot.document_len_utf16 = 520;
+        previous.text_snapshot.selection_start_utf16 = 7;
+        previous.text_snapshot.selection_end_utf16 = 7;
+        previous.text_snapshot.line_cursor_utf16 = 7;
+        previous.text_snapshot.line_cursor_chars = 7;
+
+        let mut current = snapshot("abc中def");
+        current.foreground_title = "abc中def - Notepad".to_string();
+        current.text_snapshot.document_len_utf16 = 519;
+        current.text_snapshot.selection_start_utf16 = 6;
+        current.text_snapshot.selection_end_utf16 = 6;
+        current.text_snapshot.line_cursor_utf16 = 6;
+        current.text_snapshot.line_cursor_chars = 6;
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
         );
     }
 
