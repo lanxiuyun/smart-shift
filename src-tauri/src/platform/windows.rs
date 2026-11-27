@@ -563,19 +563,19 @@ fn classify_snapshot_transition(
     // GetGUIThreadInfo lags behind IME composition updates; treating that
     // catch-up as a cursor move re-classified live pinyin and switched to English.
     if cursor_changed {
-        // Safety net: if the caret touches an active pinyin composition, suppress
-        // switching even when only the cursor moved (e.g. Microsoft Pinyin keeps
-        // the caret inside the composition and Left/Right moves it). RichEdit
-        // exposes the composition in its text buffer; recency separates freshly
-        // typed pinyin from parked committed text, so CJK adjacency is not
-        // required there (a composition can start next to digits, e.g. "z'z123").
-        let pinyin_composition = if current_text.source == "win32_edit" {
-            recent_text_edit
-                && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
-                    .is_some()
-        } else {
-            looks_like_active_pinyin_composition(current_text)
-        };
+        // Safety net: if the caret touches a pinyin block that is being typed right
+        // now, suppress switching even when only the cursor moved (Microsoft Pinyin
+        // keeps the caret inside the composition and Left/Right moves it, and
+        // selection ranges can change mid-composition). Recency separates live
+        // pinyin from parked committed text, so the neighbouring character does
+        // not matter: it may be CJK, a digit, a space, punctuation, or an emoji.
+        // Sources that report composed text keep the unconditional CJK-adjacency
+        // fallback as well.
+        let pinyin_composition = (recent_text_edit
+            && pinyin_run_at_caret(&current_text.line_text, current_text.line_cursor_chars)
+                .is_some())
+            || (current_text.source != "win32_edit"
+                && looks_like_active_pinyin_composition(current_text));
         if pinyin_composition {
             return SnapshotTransition::Ignore;
         }
@@ -3844,6 +3844,78 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition(Some(&previous), &current, false, false),
             super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn ignores_caret_move_inside_fresh_pinyin_next_to_space() {
+        // The character after the composition may be a space.
+        let mut previous = snapshot("z'z 123 数字开头");
+        previous.text_snapshot.document_len_utf16 = 640;
+        previous.text_snapshot.selection_start_utf16 = 301;
+        previous.text_snapshot.selection_end_utf16 = 301;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 300;
+        current.text_snapshot.selection_end_utf16 = 300;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_caret_move_inside_fresh_pinyin_next_to_emoji() {
+        // The character after the composition may be an emoji.
+        let mut previous = snapshot("z'z🙂 123 数字开头");
+        previous.text_snapshot.document_len_utf16 = 642;
+        previous.text_snapshot.selection_start_utf16 = 301;
+        previous.text_snapshot.selection_end_utf16 = 301;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 300;
+        current.text_snapshot.selection_end_utf16 = 300;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
+    fn ignores_caret_move_inside_fresh_pinyin_next_to_space_for_uia_source() {
+        // The recent-edit rule is not limited to win32_edit: UIA/Chromium sources
+        // hit the same composition-next-to-space case, where the CJK-adjacency
+        // fallback does not apply.
+        let mut previous = snapshot("z'z 123 数字开头");
+        previous.text_snapshot.source = "uia_text_pattern";
+        previous.text_snapshot.document_len_utf16 = 640;
+        previous.text_snapshot.selection_start_utf16 = 301;
+        previous.text_snapshot.selection_end_utf16 = 301;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = previous.clone();
+        current.text_snapshot.selection_start_utf16 = 300;
+        current.text_snapshot.selection_end_utf16 = 300;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
+
+        assert_eq!(
+            super::classify_snapshot_transition(Some(&previous), &current, false, true),
+            super::SnapshotTransition::Ignore
         );
     }
 

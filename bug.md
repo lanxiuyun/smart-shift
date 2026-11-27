@@ -380,12 +380,16 @@ Switch   applied  reason=mode_changed  after=english
 
 - 抽出 `pinyin_run_at_caret(line_text, cursor_chars)`，返回光标紧贴的
   小写 ASCII / 撇号块范围。
-- `win32_edit` 来源在 `recent_text_edit` 为 true 时，只要光标紧贴拼音块
-  就按活组合处理，**不再要求左右贴汉字**（组合可以紧邻数字、标点）。
-  其他来源行为不变。
+- 「最近 3 秒内有文本编辑 + 光标紧贴拼音块 → 按活组合处理」规则**适用于所有来源**，
+  且**邻居字符不限**：汉字、数字、空格、标点、emoji 都可以（组合块本身只由
+  小写字母和撇号组成，邻居不参与判定）。
+- 非 `win32_edit` 来源仍额外保留原来的「拼音块左右贴汉字」无条件兜底。
 - 回归测试：
   - `ignores_caret_move_inside_fresh_pinyin_next_to_digits`
   - `emits_caret_move_inside_parked_pinyin_next_to_digits`
+  - `ignores_caret_move_inside_fresh_pinyin_next_to_space`
+  - `ignores_caret_move_inside_fresh_pinyin_next_to_emoji`
+  - `ignores_caret_move_inside_fresh_pinyin_next_to_space_for_uia_source`
 
 ### 验证
 
@@ -393,7 +397,7 @@ Switch   applied  reason=mode_changed  after=english
 cd src-tauri && cargo test
 ```
 
-127 项测试全部通过。行首/数字旁的拼音输入不再误切；放置已久（超过 3 秒）
-的文本光标移动仍会正常触发分类。
+130 项测试全部通过。行首/数字/空格/emoji 旁的拼音输入不再误切；放置已久
+（超过 3 秒）的文本光标移动仍会正常触发分类。
 
 
