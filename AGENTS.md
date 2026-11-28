@@ -304,7 +304,8 @@ ForegroundWatcher::run_until_controlled
                                 └── emit_watcher_event
                                       └── EventLogger::append_event   (kind="event")
                                             └── daily JSONL file
-                                └── trace (Emit always; Suppressed/Ignore only near-miss)
+                                └── trace (Emit always; Suppressed/Ignore only near-miss;
+                                      composition start only, not every keystroke)
                                       └── EventLogger::append_trace   (kind="trace")
 ```
 

@@ -213,6 +213,7 @@ impl ForegroundWatcher {
         let mut last_error: Option<String> = None;
         let mut suppressed_text_edit = false;
         let mut last_pinyin_edit: Option<(Instant, (usize, usize))> = None;
+        let mut was_composing = false;
         let mut was_paused = false;
 
         while !control.stop_requested() {
@@ -227,6 +228,7 @@ impl ForegroundWatcher {
                 last_error = None;
                 suppressed_text_edit = false;
                 last_pinyin_edit = None;
+                was_composing = false;
                 was_paused = false;
             }
 
@@ -306,10 +308,13 @@ impl ForegroundWatcher {
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
                     if composing {
-                        if let (Some(logger), Some(previous)) =
-                            (self.event_logger.as_deref(), last_snapshot.as_ref())
-                        {
-                            if trace_state_changed(previous, &snapshot) {
+                        // Record only the start of a composition, not every
+                        // keystroke: a broken composition shows up at the next
+                        // non-composing poll, whose `prev` is the last live state.
+                        if !was_composing {
+                            if let (Some(logger), Some(previous)) =
+                                (self.event_logger.as_deref(), last_snapshot.as_ref())
+                            {
                                 append_poll_trace(
                                     logger,
                                     Some(previous),
@@ -318,11 +323,13 @@ impl ForegroundWatcher {
                                     recent_pinyin_edit,
                                 );
                             }
+                            was_composing = true;
                         }
                         last_snapshot = Some(snapshot);
                         thread::sleep(self.interval);
                         continue;
                     }
+                    was_composing = false;
 
                     let transition = classify_snapshot_transition(
                         last_snapshot.as_ref(),

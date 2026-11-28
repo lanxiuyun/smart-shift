@@ -242,9 +242,10 @@ decision.mode.is_none()
     `logger.rs::watcher_event_value`。详情字段（窗口/光标/选区/文档长度等）始终写入。
   - `kind: "trace"`：逐轮快照，**始终开启**，但只记“决策相关”的轮次：
     `Emit` 始终记录；`SuppressedTextEdit` / `Ignore` 只在**近失**（按当前位置分类的目标
-    语言 ≠ 当前输入法，即“本该切但没切”）时记录。空行、无文本、无语言信号、同语言内
-    的光标移动不写，避免聚焦切换等抖动刷屏。含 `prev` / `cur` 快照、`transition`、
-    `composing`、`recent_pinyin_edit` 等。
+    语言 ≠ 当前输入法，即“本该切但没切”）时记录；组合期间只在**组合开始时**记一条
+    （不逐键记录——组合被打断时，下一个非组合轮次的 `prev` 就是最后的现场）。
+    空行、无文本、无语言信号、同语言内的光标移动不写，避免聚焦切换等抖动刷屏。
+    含 `prev` / `cur` 快照、`transition`、`composing`、`recent_pinyin_edit` 等。
   - `kind: "extension"`：VS Code 扩展的调试行。
 - `error.log`：UI 启动失败等不可恢复错误。
 - 终端：只打印实际切换/保持的 Emit 块（窗口、行、IME、Switch），不打印逐轮 trace。
