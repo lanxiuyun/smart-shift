@@ -2534,6 +2534,13 @@ fn append_poll_trace(
     recent_pinyin_edit: Option<(usize, usize)>,
     uia_composition: bool,
 ) {
+    // Raw IMM32 mode readings, for diagnosing TSF IMEs (WeType in Chromium)
+    // whose per-window mode does not follow the document context.
+    let focus_hwnd = current.focus_hwnd as HWND;
+    let ime_open = read_ime_open_status(focus_hwnd).ok();
+    let ime_conv_imc = read_ime_conversion_status(focus_hwnd).ok();
+    let ime_conv_wnd = read_ime_conversion_status_via_default_window(focus_hwnd).ok();
+
     let trace = serde_json::json!({
         "process": current.process_name,
         "class": current.focus_class,
@@ -2542,6 +2549,9 @@ fn append_poll_trace(
             .unwrap_or_else(|| "composing_skip".to_string()),
         "recent_pinyin_edit": recent_pinyin_edit,
         "uia_composition": uia_composition,
+        "ime_open": ime_open,
+        "ime_conv_imc": ime_conv_imc,
+        "ime_conv_wnd": ime_conv_wnd,
         "prev": previous.map(trace_snapshot_value),
         "cur": trace_snapshot_value(current),
     });
