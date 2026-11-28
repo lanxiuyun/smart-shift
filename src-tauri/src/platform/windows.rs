@@ -330,10 +330,18 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
-                    let trace_poll = transition != SnapshotTransition::Ignore
-                        || last_snapshot
-                            .as_ref()
-                            .map_or(true, |previous| trace_state_changed(previous, &snapshot));
+                    // Trace only decision-relevant polls. Focusing another window
+                    // produces a burst of transient snapshots (empty line, missing
+                    // text, UIA source flapping) that carry no diagnostic value.
+                    let state_changed = last_snapshot
+                        .as_ref()
+                        .map_or(true, |previous| trace_state_changed(previous, &snapshot));
+                    let near_miss = is_near_miss(&snapshot);
+                    let trace_poll = match transition {
+                        SnapshotTransition::Emit => true,
+                        SnapshotTransition::SuppressedTextEdit => near_miss,
+                        SnapshotTransition::Ignore => state_changed && near_miss,
+                    };
                     if trace_poll {
                         if let Some(logger) = self.event_logger.as_deref() {
                             append_poll_trace(
@@ -2282,6 +2290,18 @@ fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
             .all(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
 }
 
+/// True when the current snapshot classifies to a different mode than the IME
+/// is in: the "should have switched but did not" case that makes a poll worth
+/// recording. Empty or language-neutral lines are never near misses.
+fn is_near_miss(snapshot: &ForegroundSnapshot) -> bool {
+    match classify_snapshot(&snapshot.text_snapshot) {
+        Ok(decision) => decision
+            .mode
+            .is_some_and(|mode| Some(mode) != snapshot.ime_mode),
+        Err(_) => false,
+    }
+}
+
 /// Fields that make a poll worth tracing: anything that can influence the
 /// transition decision. Caret rect is included in the trace payload but not
 /// here, because it can toggle with caret blinking and would flood the log.
@@ -3876,6 +3896,27 @@ mod tests {
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Ignore
         );
+    }
+
+    #[test]
+    fn detects_near_miss_for_trace_filter() {
+        // Caret inside an English run while the IME is Chinese: should have
+        // switched, so the poll is worth tracing.
+        let mut chinese_ime = snapshot("中文abc中文");
+        chinese_ime.text_snapshot.line_cursor_chars = 3;
+        chinese_ime.ime_mode = Some(InputMode::Chinese);
+        assert!(super::is_near_miss(&chinese_ime));
+
+        // Same position with the matching IME mode is not interesting.
+        let mut matched = snapshot("中文abc中文");
+        matched.text_snapshot.line_cursor_chars = 3;
+        matched.ime_mode = Some(InputMode::English);
+        assert!(!super::is_near_miss(&matched));
+
+        // Empty lines and weak-signal positions are not near misses.
+        let mut blank = snapshot("");
+        blank.ime_mode = Some(InputMode::Chinese);
+        assert!(!super::is_near_miss(&blank));
     }
 
     #[test]
