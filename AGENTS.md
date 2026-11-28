@@ -385,7 +385,7 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
 - **Tray menu**: `Open`, `Pause / Resume`, `Quit`.
 - **Close button**: hides the window while the tray exists; exits if tray creation failed.
 - **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
-- **Panel tabs**: Runtime, Config, Acceptance, Logs. `--show` opens on Acceptance; opening from the tray starts on Runtime. The Logs tab only shows today's log path with "open folder" and "copy path" actions; the live event list was removed because the log file is the single diagnostic artifact (users attach it to bug reports) and the terminal is the developer view.
+- **Panel tabs**: Runtime and Acceptance. Runtime holds watcher status, configuration (poll interval, auto start, whitelist, app list, save/reset), and the log card (today's path, open folder, copy path). `--show` opens on Acceptance; opening from the tray starts on Runtime. There is no separate live log view: the log file is the diagnostic artifact and the terminal is the developer view.
 - **Acceptance page**: three editable mixed Chinese/English samples. Moving or clicking the cursor updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
 - **Runtime refresh**: current IME mode is sampled once per second only while the window is visible.
 - **Configuration**: saved to JSON immediately on Save/Reset. Debug toggling also persists. Poll interval changes take effect after restart.

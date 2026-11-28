@@ -24,9 +24,7 @@ struct TrayMenu {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Runtime,
-    Config,
     Acceptance,
-    Logs,
 }
 
 struct SmartShiftApp {
@@ -293,10 +291,7 @@ impl SmartShiftApp {
                 }
             });
         });
-    }
 
-    fn draw_config(&mut self, ui: &mut egui::Ui) {
-        let texts = self.config_edit.language.texts();
         card(ui, texts.configuration_title, |ui| {
             ui.horizontal(|ui| {
                 ui.label(texts.poll_interval);
@@ -360,11 +355,7 @@ impl SmartShiftApp {
 
             ui.label(RichText::new(texts.configuration_hint).small().weak());
         });
-    }
 
-    fn draw_logs(&mut self, ui: &mut egui::Ui) {
-        let language = self.config_edit.language;
-        let texts = language.texts();
         card(ui, texts.logs_title, |ui| {
             ui.label(RichText::new(texts.logs_hint).small().weak());
             ui.add_space(6.0);
@@ -475,22 +466,18 @@ impl eframe::App for SmartShiftApp {
 
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.active_tab, Tab::Runtime, texts.tab_runtime);
-                        ui.selectable_value(&mut self.active_tab, Tab::Config, texts.tab_config);
                         ui.selectable_value(
                             &mut self.active_tab,
                             Tab::Acceptance,
                             texts.tab_acceptance,
                         );
-                        ui.selectable_value(&mut self.active_tab, Tab::Logs, texts.tab_logs);
                     });
                     ui.separator();
                     ui.add_space(4.0);
 
                     match self.active_tab {
                         Tab::Runtime => self.draw_runtime(ui),
-                        Tab::Config => self.draw_config(ui),
                         Tab::Acceptance => self.acceptance.ui(ui, language),
-                        Tab::Logs => self.draw_logs(ui),
                     }
                     ui.add_space(12.0);
                 });
