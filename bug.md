@@ -614,5 +614,30 @@ cd src-tauri && cargo test
 132 项测试全部通过。探针证据 + 用户实测：组合中停顿后按 `←` 不再切换；
 已提交文本移动光标仍立即触发。
 
+### 补充：UIA TextEdit 通用组合信号
+
+候选窗白名单只认微信输入法。为了对所有 TSF 输入法通用，接入 Windows UIA 的
+TextEdit 模式：`IUIAutomationTextEditPattern::GetActiveComposition()`。
+
+探针（临时 `examples/uia_composition_probe.rs`，200ms 采样）验证：
+
+```
+class=RichEditD2DPT pattern=yes comp_len=2   text="ji"
+class=RichEditD2DPT pattern=yes comp_len=19  text="jin'tian'chi'shen'm"   ← 停顿期间持续非空
+class=Chrome_WidgetWin_1 pattern=no                                        ← 不支持该模式的控件
+```
+
+实现：
+
+- `is_uia_composition_active(hwnd)`：查询焦点控件的 TextEdit 模式，组合范围文本非空
+  即视为组合中。
+- 仅在「待 Emit + 光标紧贴拼音块 + 输入法非英文模式」（`uia_composition_check_needed`）
+  时查询，命中则把 Emit 降级为 `Ignore`；常规光标移动不产生跨进程 UIA 开销。
+- 与候选窗检查互补：候选窗是免 COM 的快速路径；UIA 是通用路径。
+- 回归测试 `uia_composition_check_only_for_chinese_pinyin_run`。
+
+136 项测试全部通过。
+
+
 
 

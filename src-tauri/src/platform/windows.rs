@@ -20,9 +20,9 @@ use windows::Win32::System::Com::{
 };
 
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Line, UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern,
+    IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Line, UIA_TextEditPatternId, UIA_TextPatternId,
 };
 
 use windows::core::PCWSTR;
@@ -331,12 +331,23 @@ impl ForegroundWatcher {
                     }
                     was_composing = false;
 
-                    let transition = classify_snapshot_transition(
+                    let mut transition = classify_snapshot_transition(
                         last_snapshot.as_ref(),
                         &snapshot,
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
+                    // UIA's TextEdit pattern is an IME-agnostic composition
+                    // signal: when the focused control reports an active
+                    // composition, a pending Emit is a text-heuristic false
+                    // positive. Only consulted for the ambiguous case, so normal
+                    // caret movement pays no cross-process UIA cost.
+                    if transition == SnapshotTransition::Emit
+                        && uia_composition_check_needed(&snapshot)
+                        && is_uia_composition_active(snapshot.focus_hwnd as HWND)
+                    {
+                        transition = SnapshotTransition::Ignore;
+                    }
                     // Trace only decision-relevant polls. Focusing another window
                     // produces a burst of transient snapshots (empty line, missing
                     // text, UIA source flapping) that carry no diagnostic value.
@@ -1436,12 +1447,11 @@ fn is_ime_composing(target_hwnd: HWND) -> bool {
     }).unwrap_or(false)
 }
 
-/// Window classes of IME candidate/composition UI. Their visibility is a direct
-/// "composition in progress" signal: the UI appears while the candidate list is
-/// shown and disappears on commit, no matter how long the user pauses. TSF IMEs
-/// such as WeType do not expose the composition string through IMM32, so this is
-/// the most reliable cross-process check available. Add new prefixes here after
-/// probing an IME (the class must be a top-level visible window owned by it).
+/// Window classes of IME candidate/composition UI. Their visibility is a cheap
+/// "composition in progress" fast path for IMEs whose candidate window is a
+/// separate top-level window (WeType); it needs no COM. UIA's TextEdit pattern
+/// (`is_uia_composition_active`) is the IME-agnostic fallback. Add new prefixes
+/// here after probing an IME.
 const IME_CANDIDATE_WINDOW_CLASS_PREFIXES: &[&str] = &["WeType.NativeCandidate"];
 
 fn is_ime_candidate_window_class(class_name: &str) -> bool {
@@ -1479,6 +1489,58 @@ unsafe extern "system" fn enum_ime_candidate_window(hwnd: HWND, lparam: LPARAM) 
     }
 
     1
+}
+
+/// Ask the focused text control through UIA's TextEdit pattern whether it has an
+/// active composition. This is IME-agnostic: any TSF text control that implements
+/// the pattern reports the live composition string, no matter which IME or how
+/// long the user pauses. Controls without the pattern return `false` and fall
+/// back to the text heuristics. Verified on Notepad/RichEditD2DPT + WeType:
+/// `GetActiveComposition().GetText()` returns the pinyin while composing and an
+/// empty string after commit.
+fn is_uia_composition_active(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let active = unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .ok()
+            .and_then(|automation| {
+                focused_uia_element(&automation, hwnd)
+                    .ok()
+                    .and_then(|element| {
+                        element
+                            .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(
+                                UIA_TextEditPatternId,
+                            )
+                            .ok()
+                    })
+                    .and_then(|pattern| pattern.GetActiveComposition().ok())
+                    .and_then(|range| range.GetText(-1).ok())
+                    .map(|text| !text.to_string().is_empty())
+            })
+            .unwrap_or(false)
+    };
+
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+    active
+}
+
+/// The UIA composition probe is only needed when the text alone is ambiguous:
+/// Chinese-mode caret touching a pinyin run that the time heuristics might
+/// mistake for committed text. This keeps cross-process UIA calls out of normal
+/// caret movement.
+fn uia_composition_check_needed(snapshot: &ForegroundSnapshot) -> bool {
+    snapshot.ime_mode != Some(InputMode::English)
+        && pinyin_run_at_caret(
+            &snapshot.text_snapshot.line_text,
+            snapshot.text_snapshot.line_cursor_chars,
+        )
+        .is_some()
 }
 
 fn ime_open_status_for_mode(mode: InputMode) -> bool {
@@ -3945,6 +4007,26 @@ mod tests {
         let mut ime = base.clone();
         ime.ime_mode = Some(InputMode::Chinese);
         assert!(super::trace_state_changed(&base, &ime));
+    }
+
+    #[test]
+    fn uia_composition_check_only_for_chinese_pinyin_run() {
+        let mut composing = snapshot("这三个bug好像");
+        composing.text_snapshot.line_cursor_chars = 4;
+        composing.text_snapshot.line_cursor_utf16 = 4;
+        composing.text_snapshot.selection_start_utf16 = 4;
+        composing.text_snapshot.selection_end_utf16 = 4;
+        composing.ime_mode = Some(InputMode::Chinese);
+        assert!(super::uia_composition_check_needed(&composing));
+
+        let mut english = composing.clone();
+        english.ime_mode = Some(InputMode::English);
+        assert!(!super::uia_composition_check_needed(&english));
+
+        let mut outside = composing.clone();
+        outside.text_snapshot.line_cursor_chars = 7;
+        outside.text_snapshot.line_cursor_utf16 = 7;
+        assert!(!super::uia_composition_check_needed(&outside));
     }
 
     #[test]
