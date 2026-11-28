@@ -782,6 +782,56 @@ cd src-tauri && cargo test
 
 141 项测试全部通过。
 
+---
+
+## Bug 15：删除标点/提交候选后误切英文（删除例外过宽）
+
+**日期**：2026-11-28
+
+### 现象
+
+在 ZCode 里打中文时，在英文单词 `bug` 旁边删掉一个标点（或回车提交第一个候选
+`bug`），输入法被切成英文。用户预期：只有光标移到英文处/在英文处移动光标才切换，
+编辑动作不应切换。
+
+### 根因
+
+Bug 14 的删除例外只检查“删除后的目标语言 != 当前 IME”，没有检查“删除是否改变了
+光标处的语言”。日志现场（19:36:42.516）：
+
+```
+Emit chinese -> english  doc 177 -> 176  cur 169 -> 169
+line "...英文单词比如bug，就直..."
+```
+
+删除的是英文旁的标点：删除前后光标左侧都是 `bug`（英文），语言并没有变化，
+但仍然触发了切换。
+
+### 修复
+
+`deletion_switches_mode` 增加“语言必须发生变化”的条件：
+
+```rust
+current_decision.mode.is_some()
+    && current_decision.mode != previous_decision.mode
+    && current_decision.mode != current_mode
+```
+
+只有删除让光标跨过语言边界（删除前后分类结果不同）才重新分类；删标点、
+同语言内删除保持编辑抑制。
+
+新增回归测试 `suppresses_deletion_that_keeps_caret_language`。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+142 项测试全部通过。`bug，` 中删逗号不切换；`中中中中eeeee中中中` 退格跨越
+语言边界仍按新位置切换。
+
+
 
 
 

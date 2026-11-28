@@ -342,10 +342,11 @@ mode differs from the current IME mode, the watcher re-classifies as if the care
 there. All other text input remains suppressed.
 
 **Deletion exception:** deleting at the caret normally stays suppressed, but when the deletion
-leaves the caret in a context that needs the other language, the watcher re-classifies as if the
-caret had been moved there. Deleting lowercase ASCII or apostrophes is suppressed only while a
-pinyin run still touches the caret (indistinguishable from editing a composition); once that run
-is gone the deletion may re-classify.
+changes the language at the caret (the caret crosses a language boundary) and the new context needs
+the other language, the watcher re-classifies as if the caret had been moved there. Deleting a
+punctuator or any deletion that leaves the caret language unchanged stays an edit. Deleting lowercase
+ASCII or apostrophes is suppressed only while a pinyin run still touches the caret (indistinguishable
+from editing a composition); once that run is gone the deletion may re-classify.
 
 
 ### Ambiguity and Weak Signal Protection

@@ -733,11 +733,13 @@ fn is_whitespace_insertion_at_caret(previous: &TextSnapshot, current: &TextSnaps
 }
 
 /// Deleting at the caret is normally an edit and never triggers. The exception,
-/// symmetric to the whitespace rule: the deletion leaves the caret in a
-/// different-language context, so the decision is re-evaluated as if the caret
-/// had been moved there. Deleting lowercase ASCII / apostrophes stays suppressed
-/// while a pinyin run still touches the caret (indistinguishable from editing a
-/// composition); once that run is gone the deletion may re-classify.
+/// symmetric to the whitespace rule: the deletion must change the language at
+/// the caret (the caret crosses a language boundary), and the resulting mode
+/// differs from the current IME. Deleting a punctuator or character that leaves
+/// the caret language unchanged stays an edit. Deleting lowercase ASCII /
+/// apostrophes stays suppressed while a pinyin run still touches the caret
+/// (indistinguishable from editing a composition); once that run is gone the
+/// deletion may re-classify.
 fn deletion_switches_mode(
     previous: &TextSnapshot,
     current: &TextSnapshot,
@@ -747,10 +749,16 @@ fn deletion_switches_mode(
         return false;
     }
 
-    match classify_snapshot(current) {
-        Ok(decision) => decision.mode.is_some() && decision.mode != current_mode,
-        Err(_) => false,
-    }
+    let Ok(previous_decision) = classify_snapshot(previous) else {
+        return false;
+    };
+    let Ok(current_decision) = classify_snapshot(current) else {
+        return false;
+    };
+
+    current_decision.mode.is_some()
+        && current_decision.mode != previous_decision.mode
+        && current_decision.mode != current_mode
 }
 
 fn is_caret_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
@@ -4661,6 +4669,32 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::SuppressedTextEdit
+        );
+    }
+
+    #[test]
+    fn suppresses_deletion_that_keeps_caret_language() {
+        // "bug，" with the caret before the comma: Delete removes the comma but
+        // the caret language stays English, so it stays an edit (Bug 15).
+        let mut previous = snapshot("bug，");
+        previous.text_snapshot.document_len_utf16 = 4;
+        previous.text_snapshot.selection_start_utf16 = 3;
+        previous.text_snapshot.selection_end_utf16 = 3;
+        previous.text_snapshot.line_cursor_utf16 = 3;
+        previous.text_snapshot.line_cursor_chars = 3;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("bug");
+        current.text_snapshot.document_len_utf16 = 3;
+        current.text_snapshot.selection_start_utf16 = 3;
+        current.text_snapshot.selection_end_utf16 = 3;
+        current.text_snapshot.line_cursor_utf16 = 3;
+        current.text_snapshot.line_cursor_chars = 3;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
         );
     }
 
