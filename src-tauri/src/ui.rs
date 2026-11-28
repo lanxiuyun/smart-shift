@@ -281,10 +281,6 @@ impl SmartShiftApp {
                     self.config_edit.debug_mode = debug_enabled;
                     self.save_config_edit();
                 }
-
-                if ui.button(texts.refresh).clicked() {
-                    self.refresh_runtime();
-                }
             });
         });
 
