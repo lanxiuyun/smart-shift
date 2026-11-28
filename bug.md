@@ -511,3 +511,55 @@ cd src-tauri && cargo test
 
 130 项测试全部通过。
 
+---
+
+## Bug 10：组合输入中文本来源抖动导致误切英文
+
+**日期**：2026-11-28
+
+### 现象
+
+在记事本里输入拼音组合（`zhong'ween`）时，输入法被切成英文，拼音原样上屏。
+事件日志：
+
+```
+01:08:37 win32_edit  line# 12  cursor_chars=5  doc_len=481
+Line     "zhong'ween"
+IME      current=chinese  target=english
+Switch   applied  reason=mode_changed  after=english
+```
+
+逐轮 trace 显示，同一窗口内文本提取来源会在 `win32_edit` 与
+`uia_text_pattern` 之间偶发抖动（RichEdit 在 IME 编辑期间 `EM_GETLINE` /
+`EM_GETSEL` 可能短暂失败，回退到 UIA）。
+
+### 根因
+
+`classify_snapshot_transition` 顶部：
+
+```rust
+if previous_text.source != current_text.source {
+    return SnapshotTransition::Emit;
+}
+```
+
+来源变化被当作窗口切换强制 `Emit`，**绕过所有打字 / IME 组合抑制**。
+来源抖动一旦落在组合输入期间，就会拿缓冲区里的拼音去分类，判定英文并切换，
+切换导致组合被原样提交。
+
+### 修复
+
+- 删除“来源变化强制 Emit”。来源抖动不是光标跳转；应用/窗口切换仍由
+  `foreground_hwnd` / `focus_hwnd` 检查触发。
+- 新增回归测试 `ignores_source_flip_while_typing_pinyin`
+  （`uia_text_pattern` → `win32_edit`，组合文本只增长 1 字符且光标不动 → `Ignore`）。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+131 项测试全部通过。修复后用户无法再复现该误切。
+
+

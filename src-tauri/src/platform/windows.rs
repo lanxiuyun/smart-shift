@@ -473,9 +473,10 @@ fn classify_snapshot_transition(
         || previous_text.line_cursor_utf16 != current_text.line_cursor_utf16
         || previous_text.line_cursor_chars != current_text.line_cursor_chars;
 
-    if previous_text.source != current_text.source {
-        return SnapshotTransition::Emit;
-    }
+    // A text-source change is not a relocation: extraction can flip between
+    // win32_edit and UIA while an IME edit is in flight, and an unconditional
+    // Emit would bypass typing/composition suppression and switch mid-pinyin.
+    // App and window switches already Emit through the handle checks above.
 
     // Window titles can be derived from document content and updated a poll later:
     // Notepad names an unsaved document's first line after its text, so every
@@ -3815,6 +3816,36 @@ mod tests {
         // Backspace inside the composition is a zero-length span at the caret.
         assert!(super::span_touches_run((6, 6), (5, 8)));
         assert!(!super::span_touches_run((9, 9), (5, 8)));
+    }
+
+    #[test]
+    fn ignores_source_flip_while_typing_pinyin() {
+        // UIA fallback can take over for one poll while the IME edit is in
+        // flight. The source flip must not bypass composition suppression.
+        let mut previous = snapshot("zhong'wee");
+        previous.text_snapshot.source = "uia_text_pattern";
+        previous.text_snapshot.document_len_utf16 = 480;
+        previous.text_snapshot.line_index = 12;
+        previous.text_snapshot.selection_start_utf16 = 208;
+        previous.text_snapshot.selection_end_utf16 = 208;
+        previous.text_snapshot.line_cursor_utf16 = 5;
+        previous.text_snapshot.line_cursor_chars = 5;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("zhong'ween");
+        current.text_snapshot.source = "win32_edit";
+        current.text_snapshot.document_len_utf16 = 481;
+        current.text_snapshot.line_index = 12;
+        current.text_snapshot.selection_start_utf16 = 208;
+        current.text_snapshot.selection_end_utf16 = 208;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
     }
 
     #[test]
