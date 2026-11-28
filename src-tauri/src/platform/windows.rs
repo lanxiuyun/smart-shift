@@ -321,6 +321,7 @@ impl ForegroundWatcher {
                                     &snapshot,
                                     None,
                                     recent_pinyin_edit,
+                                    false,
                                 );
                             }
                             was_composing = true;
@@ -342,11 +343,13 @@ impl ForegroundWatcher {
                     // composition, a pending Emit is a text-heuristic false
                     // positive. Only consulted for the ambiguous case, so normal
                     // caret movement pays no cross-process UIA cost.
+                    let mut uia_composition_blocked = false;
                     if transition == SnapshotTransition::Emit
                         && uia_composition_check_needed(&snapshot)
                         && is_uia_composition_active(snapshot.focus_hwnd as HWND)
                     {
                         transition = SnapshotTransition::Ignore;
+                        uia_composition_blocked = true;
                     }
                     // Trace only decision-relevant polls. Focusing another window
                     // produces a burst of transient snapshots (empty line, missing
@@ -358,7 +361,9 @@ impl ForegroundWatcher {
                     let trace_poll = match transition {
                         SnapshotTransition::Emit => true,
                         SnapshotTransition::SuppressedTextEdit => near_miss,
-                        SnapshotTransition::Ignore => state_changed && near_miss,
+                        SnapshotTransition::Ignore => {
+                            uia_composition_blocked || (state_changed && near_miss)
+                        }
                     };
                     if trace_poll {
                         if let Some(logger) = self.event_logger.as_deref() {
@@ -368,6 +373,7 @@ impl ForegroundWatcher {
                                 &snapshot,
                                 Some(transition),
                                 recent_pinyin_edit,
+                                uia_composition_blocked,
                             );
                         }
                     }
@@ -2421,6 +2427,7 @@ fn append_poll_trace(
     current: &ForegroundSnapshot,
     transition: Option<SnapshotTransition>,
     recent_pinyin_edit: Option<(usize, usize)>,
+    uia_composition: bool,
 ) {
     let trace = serde_json::json!({
         "process": current.process_name,
@@ -2429,6 +2436,7 @@ fn append_poll_trace(
             .map(|value| format!("{value:?}"))
             .unwrap_or_else(|| "composing_skip".to_string()),
         "recent_pinyin_edit": recent_pinyin_edit,
+        "uia_composition": uia_composition,
         "prev": previous.map(trace_snapshot_value),
         "cur": trace_snapshot_value(current),
     });
