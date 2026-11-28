@@ -549,6 +549,10 @@ fn classify_snapshot_transition(
             return SnapshotTransition::Emit;
         }
 
+        if deletion_switches_mode(previous_text, current_text, current.ime_mode) {
+            return SnapshotTransition::Emit;
+        }
+
         if looks_like_text_edit(previous_text, current_text) {
             return SnapshotTransition::SuppressedTextEdit;
         }
@@ -726,6 +730,77 @@ fn is_whitespace_insertion_at_caret(previous: &TextSnapshot, current: &TextSnaps
     curr_chars[insert_at..insert_at + inserted_len]
         .iter()
         .all(|ch| ch.is_whitespace())
+}
+
+/// Deleting at the caret is normally an edit and never triggers. The exception,
+/// symmetric to the whitespace rule: the deletion removes non-pinyin text and
+/// the caret lands in a different-language context, so the decision is
+/// re-evaluated as if the caret had been moved there. Deleting lowercase ASCII /
+/// apostrophes stays suppressed because it is indistinguishable from editing a
+/// pinyin composition.
+fn deletion_switches_mode(
+    previous: &TextSnapshot,
+    current: &TextSnapshot,
+    current_mode: Option<InputMode>,
+) -> bool {
+    if !is_caret_deletion(previous, current) {
+        return false;
+    }
+
+    match classify_snapshot(current) {
+        Ok(decision) => decision.mode.is_some() && decision.mode != current_mode,
+        Err(_) => false,
+    }
+}
+
+fn is_caret_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
+    if previous.line_index != current.line_index {
+        return false;
+    }
+
+    let prev_chars: Vec<char> = previous.line_text.chars().collect();
+    let curr_chars: Vec<char> = current.line_text.chars().collect();
+    if curr_chars.len() >= prev_chars.len() {
+        return false;
+    }
+
+    let common_prefix_len = prev_chars
+        .iter()
+        .zip(curr_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (prev_chars.len() - common_prefix_len).min(curr_chars.len() - common_prefix_len);
+    let common_suffix_len = if max_suffix > 0 {
+        prev_chars[prev_chars.len() - max_suffix..]
+            .iter()
+            .zip(curr_chars[curr_chars.len() - max_suffix..].iter())
+            .rev()
+            .take_while(|(a, b)| a == b)
+            .count()
+    } else {
+        0
+    };
+
+    let removed = &prev_chars[common_prefix_len..prev_chars.len() - common_suffix_len];
+    if removed.is_empty() {
+        return false;
+    }
+
+    let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
+    if removed.iter().all(|&ch| is_pinyin_char(ch)) {
+        return false;
+    }
+
+    // Backspace leaves the caret after the removed span (start + len), Delete
+    // before it; both land on the removal point. Deleting a selection also
+    // collapses to the removal point.
+    let deletion_at = common_prefix_len;
+    let prev_caret = previous.line_cursor_chars;
+    let caret_at_deletion = current.line_cursor_chars == deletion_at;
+    let caret_at_edge = prev_caret == deletion_at + removed.len()
+        || prev_caret == deletion_at
+        || previous.selection_start_utf16 != previous.selection_end_utf16;
+    caret_at_deletion && caret_at_edge
 }
 
 fn looks_like_newline_followup(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
@@ -4504,6 +4579,83 @@ mod tests {
         assert_eq!(
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn emits_when_deleting_cjk_reveals_english_context() {
+        // "中abc" with the caret after 中: Backspace removes the CJK character
+        // and the caret now sits before the English run.
+        let mut previous = snapshot("中abc");
+        previous.text_snapshot.document_len_utf16 = 4;
+        previous.text_snapshot.selection_start_utf16 = 1;
+        previous.text_snapshot.selection_end_utf16 = 1;
+        previous.text_snapshot.line_cursor_utf16 = 1;
+        previous.text_snapshot.line_cursor_chars = 1;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("abc");
+        current.text_snapshot.document_len_utf16 = 3;
+        current.text_snapshot.selection_start_utf16 = 0;
+        current.text_snapshot.selection_end_utf16 = 0;
+        current.text_snapshot.line_cursor_utf16 = 0;
+        current.text_snapshot.line_cursor_chars = 0;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn suppresses_deletion_within_chinese_text() {
+        // Deleting inside Chinese text keeps the same language: no switch.
+        let mut previous = snapshot("中中中");
+        previous.text_snapshot.document_len_utf16 = 3;
+        previous.text_snapshot.selection_start_utf16 = 3;
+        previous.text_snapshot.selection_end_utf16 = 3;
+        previous.text_snapshot.line_cursor_utf16 = 3;
+        previous.text_snapshot.line_cursor_chars = 3;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("中中");
+        current.text_snapshot.document_len_utf16 = 2;
+        current.text_snapshot.selection_start_utf16 = 2;
+        current.text_snapshot.selection_end_utf16 = 2;
+        current.text_snapshot.line_cursor_utf16 = 2;
+        current.text_snapshot.line_cursor_chars = 2;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
+        );
+    }
+
+    #[test]
+    fn suppresses_lowercase_deletion_at_caret() {
+        // Deleting lowercase ASCII is indistinguishable from editing a pinyin
+        // composition, so it stays an edit even if the context is English.
+        let mut previous = snapshot("中abc");
+        previous.text_snapshot.document_len_utf16 = 4;
+        previous.text_snapshot.selection_start_utf16 = 4;
+        previous.text_snapshot.selection_end_utf16 = 4;
+        previous.text_snapshot.line_cursor_utf16 = 4;
+        previous.text_snapshot.line_cursor_chars = 4;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("中ab");
+        current.text_snapshot.document_len_utf16 = 3;
+        current.text_snapshot.selection_start_utf16 = 3;
+        current.text_snapshot.selection_end_utf16 = 3;
+        current.text_snapshot.line_cursor_utf16 = 3;
+        current.text_snapshot.line_cursor_chars = 3;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
         );
     }
 

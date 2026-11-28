@@ -723,6 +723,50 @@ cd src-tauri && cargo test
 136 项测试全部通过。Chrome 地址栏按 Enter 提交后，光标移动立即触发；组合中输入/
 删除撇号仍不会切换。
 
+---
+
+## Bug 14：Delete/Backspace 删除后光标进入另一种语言时不切换
+
+**日期**：2026-11-28
+
+### 现象
+
+在地址栏/记事本里逐个退格删除汉字（如 `中中中中中eeeeeee`），当光标最终落到
+英文区域时，输入法仍保持中文，不触发切换。用户预期删除后应像移动光标一样重新分类。
+
+### 根因
+
+“删除字符”被整体归类为编辑抑制（`looks_like_text_edit` / 同行文本变化），
+删除引起的语言上下文变化不会重新分类。
+
+### 修复
+
+新增与空格例外对称的删除例外（`deletion_switches_mode` + `is_caret_deletion`）：
+
+- 同一行、文本变短、删除片段在光标处（Backspace 在片段尾、Delete 在片段头，
+  或删除选区）；
+- 删除片段不能全是小写字母/撇号（与拼音组合编辑无法区分，保持抑制）；
+- 删除后的分类结果与当前 IME 不同时才 Emit（同语言删除保持安静）。
+
+回归测试：
+
+- `emits_when_deleting_cjk_reveals_english_context`
+- `suppresses_deletion_within_chinese_text`
+- `suppresses_lowercase_deletion_at_caret`
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+139 项测试全部通过。删除汉字后光标落到英文区域会切英文；中文段落内删除、
+删除小写字母仍不触发。
+
+> 说明：这改变了此前“删除一律不触发”的规则，`AGENTS.md` 与
+> `docs/watcher-behavior.md` 已同步为“删除例外”。
+
+
 
 
 

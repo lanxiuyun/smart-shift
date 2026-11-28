@@ -329,7 +329,7 @@ The watcher polls on an interval and must **only emit on cursor/focus relocation
 
 **Should NOT trigger:**
 - Typing characters
-- Deleting characters
+- Deleting characters (except the deletion exception below)
 - Pressing `Enter` to create a new blank line
 - IME commit that changes document length without a line relocation
 - Manual IME mode toggle by itself (e.g., pressing `Shift`)
@@ -340,6 +340,12 @@ The watcher polls on an interval and must **only emit on cursor/focus relocation
 switch. When the new caret is directly adjacent to a language token on the right and the resulting
 mode differs from the current IME mode, the watcher re-classifies as if the caret had been moved
 there. All other text input remains suppressed.
+
+**Deletion exception:** deleting non-pinyin text at the caret normally stays suppressed, but when
+the deletion leaves the caret in a context that needs the other language, the watcher re-classifies
+as if the caret had been moved there. Deleting lowercase ASCII or apostrophes stays suppressed
+because it is indistinguishable from editing a pinyin composition.
+
 
 ### Ambiguity and Weak Signal Protection
 
