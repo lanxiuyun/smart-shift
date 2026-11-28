@@ -3,13 +3,14 @@ use crate::config::AppConfig;
 use crate::context::LineContext;
 use crate::ime::InputMode;
 use crate::logger::EventLogger;
+use crate::now_millis;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -161,6 +162,7 @@ pub struct WatcherEvent {
 pub struct ForegroundWatcher {
     interval: Duration,
     debug: Arc<AtomicBool>,
+    capture_until: Arc<AtomicU64>,
     app_config: Arc<RwLock<AppConfig>>,
     event_logger: Option<Arc<EventLogger>>,
 }
@@ -185,10 +187,12 @@ impl ForegroundWatcher {
         debug: Arc<AtomicBool>,
         app_config: Arc<RwLock<AppConfig>>,
         event_logger: Option<Arc<EventLogger>>,
+        capture_until: Arc<AtomicU64>,
     ) -> Self {
         Self {
             interval: Duration::from_millis(interval_ms.max(50)),
             debug,
+            capture_until,
             app_config,
             event_logger,
         }
@@ -315,8 +319,9 @@ impl ForegroundWatcher {
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
                     let debug = self.debug.load(Ordering::Relaxed);
+                    let trace_enabled = debug || capture_active(&self.capture_until);
                     if composing {
-                        if debug {
+                        if trace_enabled {
                             if let (Some(logger), Some(previous)) =
                                 (self.event_logger.as_deref(), last_snapshot.as_ref())
                             {
@@ -342,7 +347,7 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
-                    let trace_poll = debug
+                    let trace_poll = trace_enabled
                         && (transition != SnapshotTransition::Ignore
                             || last_snapshot
                                 .as_ref()
@@ -2393,6 +2398,12 @@ fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
             .line_text
             .chars()
             .all(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
+}
+
+/// True while a user-triggered diagnostic capture is running.
+fn capture_active(deadline: &AtomicU64) -> bool {
+    let value = deadline.load(Ordering::Relaxed);
+    value != 0 && now_millis() < value
 }
 
 /// Fields that make a poll worth tracing: anything that can influence the

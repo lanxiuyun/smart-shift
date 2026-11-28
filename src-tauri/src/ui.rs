@@ -40,6 +40,8 @@ struct SmartShiftApp {
     tray_menu: Option<TrayMenu>,
     active_tab: Tab,
     acceptance: AcceptancePage,
+    was_capturing: bool,
+    capture_finished: bool,
 }
 
 pub fn run(shared: Arc<SharedState>) -> eframe::Result<()> {
@@ -107,6 +109,8 @@ impl SmartShiftApp {
                 Tab::Runtime
             },
             acceptance: AcceptancePage::new(),
+            was_capturing: false,
+            capture_finished: false,
         };
 
         match create_tray(app.config_edit.language) {
@@ -351,6 +355,36 @@ impl SmartShiftApp {
         card(ui, texts.logs_title, |ui| {
             ui.label(RichText::new(texts.logs_hint).small().weak());
             ui.add_space(6.0);
+
+            match self.shared.capture_remaining() {
+                Some(remaining) => {
+                    ui.label(
+                        RichText::new(fill(
+                            texts.capture_running,
+                            "seconds",
+                            remaining.as_secs() + 1,
+                        ))
+                        .small()
+                        .strong()
+                        .color(Color32::from_rgb(154, 90, 0)),
+                    );
+                    if ui.button(texts.capture_stop).clicked() {
+                        self.shared.stop_capture();
+                        self.capture_finished = true;
+                    }
+                }
+                None => {
+                    if ui.button(texts.capture_start).clicked() {
+                        self.shared.start_capture(Duration::from_secs(60));
+                        self.capture_finished = false;
+                    }
+                }
+            }
+            if self.capture_finished {
+                ui.label(RichText::new(texts.capture_done).small().strong());
+            }
+            ui.add_space(6.0);
+
             ui.horizontal_wrapped(|ui| {
                 if ui.button(texts.open_log_folder).clicked() {
                     self.open_log_folder();
@@ -392,6 +426,12 @@ impl eframe::App for SmartShiftApp {
         if visible && self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.refresh_runtime();
         }
+
+        let capturing = self.shared.capture_remaining().is_some();
+        if self.was_capturing && !capturing {
+            self.capture_finished = true;
+        }
+        self.was_capturing = capturing;
 
         context.request_repaint_after(Duration::from_millis(200));
     }
