@@ -887,6 +887,16 @@ fn pinyin_edit_span(
         return None;
     }
 
+    // An IME commit strips the separator apostrophes: "e'e'e'e" -> "eeee".
+    // That ends the composition; it must not extend the live-pinyin window
+    // (Chrome's address bar showed a 3 s dead zone after Enter for this reason).
+    if prev_changed.contains(&'\'')
+        && !curr_changed.is_empty()
+        && !curr_changed.contains(&'\'')
+    {
+        return None;
+    }
+
     Some((
         common_prefix_len,
         common_prefix_len + curr_changed.len(),
@@ -3940,6 +3950,17 @@ mod tests {
         // Pasting ordinary text (with CJK) must not extend the window.
         assert!(super::pinyin_edit_span(&text(""), &text("嗯，这三个bug好像都修好了。")).is_none());
         assert!(super::pinyin_edit_span(&text("abc"), &text("abc")).is_none());
+        // An IME commit strips separator apostrophes and ends the composition.
+        assert!(
+            super::pinyin_edit_span(
+                &text("中中中中中e'e'e'e'e'e'e"),
+                &text("中中中中中eeeeeee")
+            )
+            .is_none()
+        );
+        // Typing or deleting an apostrophe inside a composition stays live.
+        assert!(super::pinyin_edit_span(&text("中e"), &text("中e'")).is_some());
+        assert!(super::pinyin_edit_span(&text("中e'"), &text("中e")).is_some());
     }
 
     #[test]
