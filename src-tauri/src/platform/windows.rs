@@ -42,6 +42,11 @@ const COLOR_CYAN: &str = "\x1b[36m";
 /// committing CJK end the composition and must not delay normal caret handling.
 const RECENT_PINYIN_EDIT_WINDOW: Duration = Duration::from_millis(3000);
 
+/// How long after an IME composition the reported mode is treated as suspect for
+/// Chromium/TSF apps: WeType can keep reporting "english" after a manual toggle,
+/// so a matching target is rewritten instead of skipped.
+const RECENT_COMPOSITION_WINDOW: Duration = Duration::from_millis(3000);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppAdapter {
     ChromiumUia,
@@ -213,6 +218,7 @@ impl ForegroundWatcher {
         let mut last_error: Option<String> = None;
         let mut suppressed_text_edit = false;
         let mut last_pinyin_edit: Option<(Instant, (usize, usize))> = None;
+        let mut last_composition_at: Option<Instant> = None;
         let mut was_composing = false;
         let mut was_paused = false;
 
@@ -228,6 +234,7 @@ impl ForegroundWatcher {
                 last_error = None;
                 suppressed_text_edit = false;
                 last_pinyin_edit = None;
+                last_composition_at = None;
                 was_composing = false;
                 was_paused = false;
             }
@@ -308,6 +315,7 @@ impl ForegroundWatcher {
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
                     if composing {
+                        last_composition_at = Some(Instant::now());
                         // Record only the start of a composition, not every
                         // keystroke: a broken composition shows up at the next
                         // non-composing poll, whose `prev` is the last live state.
@@ -378,7 +386,18 @@ impl ForegroundWatcher {
                         }
                     }
                     if transition == SnapshotTransition::Emit {
-                        print_snapshot(&snapshot, self.event_logger.as_deref());
+                        // Chromium/TSF IMEs can report a stale mode after a
+                        // manual toggle. Shortly after a composition, rewrite an
+                        // "already english" result so the IME actually changes.
+                        let force_english_rewrite = snapshot.text_snapshot.source
+                            == "uia_text_pattern"
+                            && last_composition_at
+                                .is_some_and(|at| at.elapsed() <= RECENT_COMPOSITION_WINDOW);
+                        print_snapshot(
+                            &snapshot,
+                            self.event_logger.as_deref(),
+                            force_english_rewrite,
+                        );
                     }
                     suppressed_text_edit = transition == SnapshotTransition::SuppressedTextEdit;
                     last_snapshot = Some(snapshot);
@@ -450,7 +469,7 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                     );
                     if transition == SnapshotTransition::Emit {
-                        print_snapshot(&snapshot, self.event_logger.as_deref());
+                        print_snapshot(&snapshot, self.event_logger.as_deref(), false);
                     }
                     suppressed_text_edit = transition == SnapshotTransition::SuppressedTextEdit;
                     last_snapshot = Some(snapshot);
@@ -549,7 +568,7 @@ fn classify_snapshot_transition(
             return SnapshotTransition::Emit;
         }
 
-        if deletion_switches_mode(previous_text, current_text, current.ime_mode) {
+        if deletion_switches_mode(previous_text, current_text) {
             return SnapshotTransition::Emit;
         }
 
@@ -734,17 +753,13 @@ fn is_whitespace_insertion_at_caret(previous: &TextSnapshot, current: &TextSnaps
 
 /// Deleting at the caret is normally an edit and never triggers. The exception,
 /// symmetric to the whitespace rule: the deletion must change the language at
-/// the caret (the caret crosses a language boundary), and the resulting mode
-/// differs from the current IME. Deleting a punctuator or character that leaves
-/// the caret language unchanged stays an edit. Deleting lowercase ASCII /
-/// apostrophes stays suppressed while a pinyin run still touches the caret
-/// (indistinguishable from editing a composition); once that run is gone the
-/// deletion may re-classify.
-fn deletion_switches_mode(
-    previous: &TextSnapshot,
-    current: &TextSnapshot,
-    current_mode: Option<InputMode>,
-) -> bool {
+/// the caret (the caret crosses a language boundary). Whether that needs an IME
+/// write is decided by the switch path, which also handles a stale Chromium/TSF
+/// mode readback. Deleting a punctuator or character that leaves the caret
+/// language unchanged stays an edit. Deleting lowercase ASCII / apostrophes stays
+/// suppressed while a pinyin run still touches the caret (indistinguishable from
+/// editing a composition); once that run is gone the deletion may re-classify.
+fn deletion_switches_mode(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
     if !is_caret_deletion(previous, current) {
         return false;
     }
@@ -756,9 +771,7 @@ fn deletion_switches_mode(
         return false;
     };
 
-    current_decision.mode.is_some()
-        && current_decision.mode != previous_decision.mode
-        && current_decision.mode != current_mode
+    current_decision.mode.is_some() && current_decision.mode != previous_decision.mode
 }
 
 fn is_caret_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
@@ -2265,7 +2278,11 @@ fn uia_line_index(
     }
 }
 
-fn print_snapshot(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogger>) {
+fn print_snapshot(
+    snapshot: &ForegroundSnapshot,
+    event_logger: Option<&EventLogger>,
+    force_english_rewrite: bool,
+) {
     println!();
     println!("{}smart-shift event{}", STYLE_BOLD, STYLE_RESET);
     println!(
@@ -2288,7 +2305,7 @@ fn print_snapshot(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogg
             COLOR_CYAN, STYLE_RESET, edit.line_text
         );
 
-        print_snapshot_decision(snapshot, event_logger);
+        print_snapshot_decision(snapshot, event_logger, force_english_rewrite);
     } else {
         println!("{}Line{}     unsupported", COLOR_YELLOW, STYLE_RESET);
         println!(
@@ -2323,7 +2340,11 @@ fn print_snapshot(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogg
     }
 }
 
-fn print_snapshot_decision(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogger>) {
+fn print_snapshot_decision(
+    snapshot: &ForegroundSnapshot,
+    event_logger: Option<&EventLogger>,
+    force_english_rewrite: bool,
+) {
     let edit = &snapshot.text_snapshot;
     let current_mode = snapshot.ime_mode;
     match classify_snapshot(edit) {
@@ -2379,7 +2400,8 @@ fn print_snapshot_decision(snapshot: &ForegroundSnapshot, event_logger: Option<&
                 format_mode(current_mode),
                 format_mode(Some(target_mode))
             );
-            let switch_result = print_watcher_switch(target_mode);
+            let switch_result =
+                print_watcher_switch(target_mode, force_english_rewrite && target_mode == InputMode::English);
             let (switched, error) = match switch_result {
                 Ok(WatcherSwitchOutcome::Applied) => (true, None),
                 Ok(WatcherSwitchOutcome::SkippedAlreadyMatched)
@@ -2564,11 +2586,14 @@ fn emit_watcher_event(event_logger: Option<&EventLogger>, event: WatcherEvent) {
     }
 }
 
-fn print_watcher_switch(target_mode: InputMode) -> Result<WatcherSwitchOutcome, String> {
+fn print_watcher_switch(
+    target_mode: InputMode,
+    force: bool,
+) -> Result<WatcherSwitchOutcome, String> {
     let controller = WindowsImeController::new();
     let current_mode = controller.current_mode().ok();
 
-    match maybe_switch_watcher_mode(&controller, current_mode, target_mode) {
+    match maybe_switch_watcher_mode(&controller, current_mode, target_mode, force) {
         Ok(outcome) => {
             let switch_summary = match outcome {
                 WatcherSwitchOutcome::Applied => "applied  reason=mode_changed",
@@ -2655,9 +2680,19 @@ fn maybe_switch_watcher_mode(
     controller: &WindowsImeController,
     current_mode: Option<InputMode>,
     target_mode: InputMode,
+    force: bool,
 ) -> Result<WatcherSwitchOutcome, String> {
     match current_mode {
-        Some(mode) if mode == target_mode => Ok(WatcherSwitchOutcome::SkippedAlreadyMatched),
+        Some(mode) if mode == target_mode => {
+            if force {
+                // Chromium/TSF IMEs can keep reporting "english" after a manual
+                // toggle or our own write; rewriting the target resyncs the IME.
+                controller.switch_to(target_mode)?;
+                Ok(WatcherSwitchOutcome::Applied)
+            } else {
+                Ok(WatcherSwitchOutcome::SkippedAlreadyMatched)
+            }
+        }
         Some(_) => {
             controller.switch_to(target_mode)?;
             Ok(WatcherSwitchOutcome::Applied)
@@ -3820,7 +3855,7 @@ mod tests {
         let controller = super::WindowsImeController::new();
 
         let outcome =
-            maybe_switch_watcher_mode(&controller, Some(InputMode::Chinese), InputMode::Chinese);
+            maybe_switch_watcher_mode(&controller, Some(InputMode::Chinese), InputMode::Chinese, false);
 
         assert_eq!(outcome, Ok(WatcherSwitchOutcome::SkippedAlreadyMatched));
     }
@@ -3829,7 +3864,7 @@ mod tests {
     fn watcher_skips_switch_when_current_mode_is_unknown() {
         let controller = super::WindowsImeController::new();
 
-        let outcome = maybe_switch_watcher_mode(&controller, None, InputMode::English);
+        let outcome = maybe_switch_watcher_mode(&controller, None, InputMode::English, false);
 
         assert_eq!(outcome, Ok(WatcherSwitchOutcome::SkippedUnknownCurrentMode));
     }

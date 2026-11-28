@@ -836,6 +836,50 @@ cd src-tauri && cargo test
 143 项测试全部通过。回车提交英文候选不再切换；`中中中中eeeee中中中` 退格跨越
 语言边界仍按新位置切换。用户确认修复。
 
+---
+
+## Bug 16：Chrome 里删除回退到英文区域不切换（模式读数滞后）
+
+**日期**：2026-11-28
+
+### 现象
+
+Chrome 输入框里（微信输入法）输入 `中中中eeeceeee测试测试eee测试一下`，退格删掉
+`测试一下` 回到 `eee` 处，输入法没有切换成英文。ZCode/记事本同场景正常。
+
+### 根因
+
+日志显示删除期间 `current_mode` 一直是 `english`，所以删除例外（要求
+`target != current_mode`）没有 Emit，即使 Emit 了切换也会被 `already_matched` 跳过。
+
+但同一时段微信输入法明明在组合（`ce'shi` → 测试），原始读数（新 trace 字段）为：
+
+```
+ime_open=True  ime_conv_imc=None  ime_conv_wnd=0  → 读成 english
+```
+
+即 Chromium/TSF 场景下，微信输入法**手动切换后的模式读数会滞后**，watcher 以为
+已经是英文，实际仍是中文。
+
+### 修复
+
+- 删除例外不再比较 `current_mode`，只按“删除是否改变光标处语言”决定 Emit；
+  是否真的切换交给切换路径（已匹配时正常跳过）。
+- 新增 `force` 重写：`uia_text_pattern` 来源且 3 秒内发生过组合时，若目标为英文、
+  读数也是英文，则仍重写一次英文模式，纠正滞后的读数。参数贯穿
+  `print_snapshot` / `print_snapshot_decision` / `print_watcher_switch` /
+  `maybe_switch_watcher_mode`。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+143 项测试全部通过。Chrome 删除回退到英文区域会重写英文模式；其他来源/超过
+3 秒窗口时行为不变。
+
+
 
 
 
