@@ -4699,6 +4699,36 @@ mod tests {
     }
 
     #[test]
+    fn ignores_ime_commit_removing_zero_width_space() {
+        // WeType leaves a trailing zero-width space in the Chromium composition.
+        // Committing the first candidate (e.g. "bug") removes it, which looks
+        // like a caret deletion; the caret language is English before and after,
+        // so it must not switch (Bug 15).
+        let mut previous = snapshot("比如bug\u{200b}");
+        previous.text_snapshot.document_len_utf16 = 177;
+        previous.text_snapshot.selection_start_utf16 = 176;
+        previous.text_snapshot.selection_end_utf16 = 176;
+        previous.text_snapshot.line_index = 3;
+        previous.text_snapshot.line_cursor_utf16 = 5;
+        previous.text_snapshot.line_cursor_chars = 5;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("比如bug");
+        current.text_snapshot.document_len_utf16 = 176;
+        current.text_snapshot.selection_start_utf16 = 176;
+        current.text_snapshot.selection_end_utf16 = 176;
+        current.text_snapshot.line_index = 3;
+        current.text_snapshot.line_cursor_utf16 = 5;
+        current.text_snapshot.line_cursor_chars = 5;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Ignore
+        );
+    }
+
+    #[test]
     fn emits_when_deleting_last_latin_letter_next_to_cjk() {
         // "中e" with the caret after e: Backspace removes the last letter and the
         // caret lands after 中. No pinyin run remains, so it is a relocation.
