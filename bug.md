@@ -562,4 +562,57 @@ cd src-tauri && cargo test
 
 131 项测试全部通过。修复后用户无法再复现该误切。
 
+---
+
+## Bug 11：拼音组合停顿超过 3 秒后按方向键仍会切换
+
+**日期**：2026-11-28
+
+### 现象
+
+用微信输入法在记事本里打拼音（如 `jin'tian'chi'shen'm`），组合和候选窗保持打开，
+**停顿几秒后**按 `←` 调整拼音位置，输入法被切成英文，整段拼音原样上屏。
+日志现场（12:24:42）：`Line "让我试一下是否bug真的修好了zhen'd'xiu'hao'lme"`，
+`current=chinese target=english switched=true`，光标就在拼音末尾。
+
+### 根因
+
+- Bug 6–9 依赖“最近 3 秒内有拼音类编辑”来猜组合状态；停顿超过 3 秒窗口过期，
+  而 TSF 组合仍然活着（拼音还在文本缓冲区里），光标移动被当成跳转。
+- `ImmGetCompositionStringW` 对微信输入法这类 TSF IME 返回空，`is_ime_composing` 无效。
+- 纯文本上“停住的活组合”和“已提交文本”完全同形，时间窗口无法根治。
+
+### 证据
+
+窗口枚举探针（临时脚本，150ms 采样 90 秒）显示微信输入法的候选窗是独立可见窗口：
+
+```
+proc=wetype_renderer class=WeType.NativeCandidate.Direct2D.v2  title=WeType Native Candidate
+proc=wetype_renderer class=WeType.NativeCandidate.Decoration.v2 title=WeType Candidate Shadow and Emoji
+```
+
+它在 16–17 秒的长组合期间持续可见，提交后 0.2 秒内消失——是可靠的“组合进行中”信号。
+
+### 修复
+
+`src-tauri/src/platform/windows.rs`：
+
+- 新增 `is_ime_composition_ui_visible()`：`EnumWindows` + `IsWindowVisible` 检查顶层窗口
+  类名前缀白名单 `IME_CANDIDATE_WINDOW_CLASS_PREFIXES`（当前为
+  `WeType.NativeCandidate`，其它 IME 可探针确认后追加）。
+- watcher 的组合跳过条件增加该检查：候选/组合窗口可见时完全不切换，停顿多久都安全，
+  不再受 3 秒窗口限制。
+- 时间窗口保留为“检测不到候选窗口的 IME”的兜底。
+- 回归测试 `detects_we_type_candidate_window_classes`。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+132 项测试全部通过。探针证据 + 用户实测：组合中停顿后按 `←` 不再切换；
+已提交文本移动光标仍立即触发。
+
+
 

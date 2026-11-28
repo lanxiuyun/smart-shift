@@ -266,44 +266,52 @@ impl ForegroundWatcher {
                         }
                     }
 
-    // Track when the visible line was last edited by pinyin-style typing.
-    // RichEdit exposes the live composition string, so a caret move inside a
-    // pinyin block is only distinguishable from parked committed text by how
-    // recently that pinyin changed. Pastes and CJK commits do not count: they end
-    // the composition, so moving the caret afterwards must work immediately.
-    let same_window = last_snapshot.as_ref().is_some_and(|previous| {
-        previous.foreground_hwnd == snapshot.foreground_hwnd
-            && previous.focus_hwnd == snapshot.focus_hwnd
-    });
-    let pinyin_span = same_window
-        .then(|| {
-            last_snapshot.as_ref().and_then(|previous| {
-                pinyin_edit_span(&previous.text_snapshot, &snapshot.text_snapshot)
-            })
-        })
-        .flatten();
-    let line_changed = same_window
-        && last_snapshot.as_ref().is_some_and(|previous| {
-            previous.text_snapshot.line_text != snapshot.text_snapshot.line_text
-                || previous.text_snapshot.document_len_utf16
-                    != snapshot.text_snapshot.document_len_utf16
-        });
-    if !same_window {
-        last_pinyin_edit = None;
-    } else if let Some(span) = pinyin_span {
-        last_pinyin_edit = Some((Instant::now(), span));
-    } else if line_changed {
-        // A non-pinyin edit (CJK commit, paste, deletion elsewhere) ends the
-        // composition: drop the window so parked text responds immediately.
-        last_pinyin_edit = None;
-    }
-    let recent_pinyin_edit = last_pinyin_edit
-        .filter(|(at, _)| at.elapsed() <= RECENT_PINYIN_EDIT_WINDOW)
-        .map(|(_, span)| span);
+                    // Track when the visible line was last edited by pinyin-style
+                    // typing. RichEdit exposes the live composition string, so a
+                    // caret move inside a pinyin block is only distinguishable from
+                    // parked committed text by how recently that pinyin changed.
+                    // Pastes and CJK commits do not count: they end the composition,
+                    // so moving the caret afterwards must work immediately.
+                    let same_window = last_snapshot.as_ref().is_some_and(|previous| {
+                        previous.foreground_hwnd == snapshot.foreground_hwnd
+                            && previous.focus_hwnd == snapshot.focus_hwnd
+                    });
+                    let pinyin_span = same_window
+                        .then(|| {
+                            last_snapshot.as_ref().and_then(|previous| {
+                                pinyin_edit_span(
+                                    &previous.text_snapshot,
+                                    &snapshot.text_snapshot,
+                                )
+                            })
+                        })
+                        .flatten();
+                    let line_changed = same_window
+                        && last_snapshot.as_ref().is_some_and(|previous| {
+                            previous.text_snapshot.line_text != snapshot.text_snapshot.line_text
+                                || previous.text_snapshot.document_len_utf16
+                                    != snapshot.text_snapshot.document_len_utf16
+                        });
+                    if !same_window {
+                        last_pinyin_edit = None;
+                    } else if let Some(span) = pinyin_span {
+                        last_pinyin_edit = Some((Instant::now(), span));
+                    } else if line_changed {
+                        // A non-pinyin edit (CJK commit, paste, deletion elsewhere)
+                        // ends the composition: drop the window so parked text
+                        // responds immediately.
+                        last_pinyin_edit = None;
+                    }
+                    let recent_pinyin_edit = last_pinyin_edit
+                        .filter(|(at, _)| at.elapsed() <= RECENT_PINYIN_EDIT_WINDOW)
+                        .map(|(_, span)| span);
 
-                    // Skip IME switching if the user is actively composing (pinyin input, etc.)
+                    // Skip IME switching while the user is composing. IMM32 cannot
+                    // see TSF compositions, but the IME's candidate window is only
+                    // visible during composition, no matter how long the user pauses.
                     let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
-                        || snapshot.text_snapshot.source == "vscode_extension_composing";
+                        || snapshot.text_snapshot.source == "vscode_extension_composing"
+                        || is_ime_composition_ui_visible();
                     if composing {
                         last_snapshot = Some(snapshot);
                         thread::sleep(self.interval);
@@ -378,9 +386,10 @@ impl ForegroundWatcher {
                     }
 
                     // Skip IME switching if the user is actively composing
-                    if is_ime_composing(snapshot.focus_hwnd as HWND)
+                    let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
-                    {
+                        || is_ime_composition_ui_visible();
+                    if composing {
                         last_snapshot = Some(snapshot);
                         thread::sleep(self.interval);
                         continue;
@@ -1406,6 +1415,51 @@ fn is_ime_composing(target_hwnd: HWND) -> bool {
         };
         Ok(comp_len > 0)
     }).unwrap_or(false)
+}
+
+/// Window classes of IME candidate/composition UI. Their visibility is a direct
+/// "composition in progress" signal: the UI appears while the candidate list is
+/// shown and disappears on commit, no matter how long the user pauses. TSF IMEs
+/// such as WeType do not expose the composition string through IMM32, so this is
+/// the most reliable cross-process check available. Add new prefixes here after
+/// probing an IME (the class must be a top-level visible window owned by it).
+const IME_CANDIDATE_WINDOW_CLASS_PREFIXES: &[&str] = &["WeType.NativeCandidate"];
+
+fn is_ime_candidate_window_class(class_name: &str) -> bool {
+    IME_CANDIDATE_WINDOW_CLASS_PREFIXES
+        .iter()
+        .any(|prefix| class_name.starts_with(prefix))
+}
+
+fn is_ime_composition_ui_visible() -> bool {
+    let mut found = false;
+    unsafe {
+        EnumWindows(
+            Some(enum_ime_candidate_window),
+            &mut found as *mut bool as LPARAM,
+        );
+    }
+    found
+}
+
+unsafe extern "system" fn enum_ime_candidate_window(hwnd: HWND, lparam: LPARAM) -> Bool {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+
+    let mut buffer = [0u16; 128];
+    let written = GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+    if written <= 0 {
+        return 1;
+    }
+
+    let class_name = String::from_utf16_lossy(&buffer[..written as usize]);
+    if is_ime_candidate_window_class(&class_name) {
+        *(lparam as *mut bool) = true;
+        return 0; // stop enumeration
+    }
+
+    1
 }
 
 fn ime_open_status_for_mode(mode: InputMode) -> bool {
@@ -2616,6 +2670,7 @@ type LPARAM = Lparam;
 type WPARAM = Wparam;
 type LRESULT = Lresult;
 type UINT = u32;
+type WNDENUMPROC = Option<unsafe extern "system" fn(HWND, LPARAM) -> Bool>;
 
 const WM_GETTEXT: UINT = 0x000D;
 const WM_GETTEXTLENGTH: UINT = 0x000E;
@@ -2684,6 +2739,8 @@ unsafe extern "system" {
     fn GetGUIThreadInfo(idThread: Dword, lpgui: *mut GUITHREADINFO) -> Bool;
     fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
     fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> Bool;
+    fn IsWindowVisible(hWnd: HWND) -> Bool;
 }
 
 #[link(name = "kernel32")]
@@ -3846,6 +3903,20 @@ mod tests {
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Ignore
         );
+    }
+
+    #[test]
+    fn detects_we_type_candidate_window_classes() {
+        assert!(super::is_ime_candidate_window_class(
+            "WeType.NativeCandidate.Direct2D.v2"
+        ));
+        assert!(super::is_ime_candidate_window_class(
+            "WeType.NativeCandidate.Decoration.v2"
+        ));
+        assert!(!super::is_ime_candidate_window_class("Notepad"));
+        assert!(!super::is_ime_candidate_window_class(
+            "Windows.UI.Core.CoreWindow"
+        ));
     }
 
     #[test]
