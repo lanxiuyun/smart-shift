@@ -246,8 +246,7 @@ decision.mode.is_none()
     `composing`、`recent_pinyin_edit` 等，被忽略的轮次也能看到原因。
   - `kind: "extension"`：VS Code 扩展的调试行（原先只显示在 UI）。
 - `error.log`：UI 启动失败等不可恢复错误。
-- 终端：非 debug 只打印实际切换/保持的 Emit 块；debug 追加每个记录轮次的一行
-  `[trace]`，方便不打开文件时直接观察。
+- 终端：只打印实际切换/保持的 Emit 块；逐轮 trace 只写日志文件（debug 模式），不刷终端。
 - 概览页的日志卡片：当天文件路径、「打开日志目录」、「复制日志路径」。
 
 排查“光标移动了但没有触发事件”：在概览页打开 debug → 复现 → 在当天日志里找

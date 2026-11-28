@@ -305,8 +305,7 @@ ForegroundWatcher::run_until_controlled
                                       └── EventLogger::append_event   (kind="event")
                                             └── daily JSONL file
                                 └── debug trace (state changes / non-Ignore)
-                                      ├── EventLogger::append_trace   (kind="trace")
-                                      └── console one-liner
+                                      └── EventLogger::append_trace   (kind="trace")
 ```
 
 ---
@@ -426,7 +425,7 @@ Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri 
 - Microsoft Pinyin compatibility requires the conversion-mode path (`IME_CMODE_NATIVE`), not only IMM open status.
 - The classifier uses adjacent-first, left-bias resolution; neutral separators only affect adjacency. `NoSignal` and `NoNearbySignal` must preserve the current mode, never force Chinese.
 - Never slice a `&str` by a character count. Convert character offsets to UTF-16 with `utf16_len_of_char_prefix` (or use `char_indices`) before taking lengths; CJK text makes byte and character offsets diverge.
-- `WatcherEvent` is written on every watcher trigger (Emit); when adding fields, update the logger (`logger.rs`). Debug mode additionally writes per-poll `kind:"trace"` records with `prev`/`cur` snapshots and prints one-line traces to the console; the UI does not render watcher events.
+- `WatcherEvent` is written on every watcher trigger (Emit); when adding fields, update the logger (`logger.rs`). Debug mode additionally writes per-poll `kind:"trace"` records with `prev`/`cur` snapshots (file only, no console output); the UI does not render watcher events.
 - Keep the `windows` crate at 0.62 while wgpu 0.37 is in use; a 0.61 pin breaks `gpu-allocator`/`wgpu-hal` type compatibility.
 - `build.rs` embeds `icons/icon.ico` and version metadata with winresource. Keep `icon.ico`, `32x32.png`, and `128x128.png` in sync when changing the app icon.
 - `tray-icon` must be created on the thread running the event loop; `SmartShiftApp::new` is the correct place.

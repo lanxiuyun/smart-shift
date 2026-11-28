@@ -328,11 +328,6 @@ impl ForegroundWatcher {
                                         None,
                                         recent_pinyin_edit,
                                     );
-                                    print_trace_line(
-                                        &snapshot,
-                                        "composing_skip",
-                                        recent_pinyin_edit,
-                                    );
                                 }
                             }
                         }
@@ -359,13 +354,6 @@ impl ForegroundWatcher {
                                 last_snapshot.as_ref(),
                                 &snapshot,
                                 Some(transition),
-                                recent_pinyin_edit,
-                            );
-                        }
-                        if transition != SnapshotTransition::Emit {
-                            print_trace_line(
-                                &snapshot,
-                                &format!("{transition:?}"),
                                 recent_pinyin_edit,
                             );
                         }
@@ -2122,34 +2110,6 @@ fn uia_line_index(
         }
         line_index += moved as usize;
     }
-}
-
-/// One-line per-poll trace for the developer console. Only printed in debug
-/// mode; the log file always carries the full record.
-fn print_trace_line(
-    snapshot: &ForegroundSnapshot,
-    decision: &str,
-    recent_pinyin_edit: Option<(usize, usize)>,
-) {
-    let edit = &snapshot.text_snapshot;
-    println!(
-        "{}[trace]{} {:<18} {:<14} \"{}\"  cursor={} sel=({},{}) doc={} ime={} edit={:?}",
-        COLOR_DIM,
-        STYLE_RESET,
-        decision,
-        if snapshot.process_name.is_empty() {
-            "unknown"
-        } else {
-            &snapshot.process_name
-        },
-        truncate_chars(&edit.line_text, 80),
-        edit.line_cursor_chars,
-        edit.selection_start_utf16,
-        edit.selection_end_utf16,
-        edit.document_len_utf16,
-        format_mode(snapshot.ime_mode),
-        recent_pinyin_edit,
-    );
 }
 
 fn print_snapshot(
