@@ -144,7 +144,7 @@ Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as
 │   │   ├── context.rs            # Line/cursor context helpers
 │   │   ├── ime.rs                # InputMode enum (Chinese/English)
 │   │   ├── diagnostics.rs        # Startup IME/UIA checks
-│   │   ├── logger.rs             # JSONL event log + error log + retention
+│   │   ├── logger.rs             # JSONL event log + per-poll trace (debug) + error log + retention
 │   │   └── platform/
 │   │       ├── mod.rs
 │   │       └── windows.rs        # Win32 watcher, IME control, UIA/Win32 extraction

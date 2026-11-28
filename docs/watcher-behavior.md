@@ -228,3 +228,24 @@ decision.mode.is_none()
 - `src-tauri/src/context.rs` — 行上下文构建
 - `src-tauri/src/platform/windows.rs` — watcher 主循环、触发判定、IME 控制
 - `src-tauri/src/ime.rs` — `InputMode` 枚举
+
+---
+
+## 八、日志与排查
+
+日志目录：`%LOCALAPPDATA%\smart-shift\logs`
+
+- `YYYY-MM-DD.log`：JSONL，每天一个文件，启动时清理 7 天前的日志。
+  - `kind: "event"`：每次 watcher **Emit** 一条，字段见
+    `logger.rs::watcher_event_value`（debug 模式才带窗口/光标等详情）。
+  - `kind: "trace"`：逐轮快照，**仅 debug 模式**写入。只在快照状态发生变化或
+    transition 不是纯 `Ignore` 时记录，包含 `prev` / `cur` 快照、`transition`、
+    `composing`、`recent_pinyin_edit` 等，被忽略的轮次也能看到原因。
+- `error.log`：UI 启动失败等不可恢复错误。
+- Logs 标签页：内存中最近 100 条实时事件、当天文件路径、「打开日志目录」按钮。
+
+排查“光标移动了但没有触发事件”：在 Config 打开 debug → 复现 → 在当天日志里找
+`kind: "trace"` 对应时间段的 `prev` / `cur` / `transition`，不需要再临时加 trace。
+
+caret 矩形不参与“状态变化”判定（会随光标闪烁抖动），但仍会写进 trace 的 `cur` 快照，
+需要时可直接查看。

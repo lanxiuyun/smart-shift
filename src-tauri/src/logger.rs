@@ -36,19 +36,40 @@ impl EventLogger {
     }
 
     pub fn append_event(&self, event: &WatcherEvent) -> Result<PathBuf, String> {
+        let payload = serde_json::json!({
+            "timestamp": self.timestamp()?,
+            "kind": "event",
+            "event": watcher_event_value(event),
+        });
+        self.append_payload(&payload)
+    }
+
+    /// Append a per-poll watcher trace record (debug mode only). Trace records
+    /// carry the previous/current snapshots and the transition decision, so a
+    /// poll that was ignored is still explainable afterwards. They are written
+    /// only when something changed or the transition was not a plain Ignore,
+    /// which keeps the daily file readable.
+    pub fn append_trace(&self, trace: &Value) -> Result<PathBuf, String> {
+        let payload = serde_json::json!({
+            "timestamp": self.timestamp()?,
+            "kind": "trace",
+            "trace": trace,
+        });
+        self.append_payload(&payload)
+    }
+
+    fn timestamp(&self) -> Result<String, String> {
+        local_now()
+            .format(&Rfc3339)
+            .map_err(|e| format!("failed to format log timestamp: {e}"))
+    }
+
+    fn append_payload(&self, payload: &Value) -> Result<PathBuf, String> {
         let path = self.current_log_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create log directory {}: {e}", parent.display()))?;
         }
-
-        let timestamp = local_now()
-            .format(&Rfc3339)
-            .map_err(|e| format!("failed to format log timestamp: {e}"))?;
-        let payload = serde_json::json!({
-            "timestamp": timestamp,
-            "event": watcher_event_value(event),
-        });
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -224,6 +245,33 @@ mod tests {
 
         assert!(content.contains("\"line_text\":\"hello\""));
         assert!(content.contains("\"reason\":\"neighbor_cjk\""));
+
+        remove_dir_if_exists(&temp_dir);
+    }
+
+    #[test]
+    fn appends_trace_records_with_kind() {
+        let temp_dir = unique_temp_dir();
+        remove_dir_if_exists(&temp_dir);
+
+        let logger = EventLogger::new(temp_dir.clone());
+        let path = logger
+            .append_trace(&serde_json::json!({ "transition": "Ignore", "line": "中中" }))
+            .expect("append trace");
+        let content = fs::read_to_string(&path).expect("read log file");
+        let value: serde_json::Value = serde_json::from_str(content.trim()).expect("parse trace");
+
+        assert_eq!(value["kind"], "trace");
+        assert!(value["timestamp"].is_string());
+        assert_eq!(value["trace"]["transition"], "Ignore");
+
+        logger
+            .append_event(&test_event("hello"))
+            .expect("append event");
+        let content = fs::read_to_string(&path).expect("read log file");
+        let last: serde_json::Value =
+            serde_json::from_str(content.lines().last().expect("last line")).expect("parse event");
+        assert_eq!(last["kind"], "event");
 
         remove_dir_if_exists(&temp_dir);
     }

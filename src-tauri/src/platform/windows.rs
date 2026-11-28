@@ -313,6 +313,21 @@ impl ForegroundWatcher {
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
                     if composing {
+                        if self.debug.load(Ordering::Relaxed) {
+                            if let (Some(logger), Some(previous)) =
+                                (self.event_logger.as_deref(), last_snapshot.as_ref())
+                            {
+                                if trace_state_changed(previous, &snapshot) {
+                                    append_poll_trace(
+                                        logger,
+                                        Some(previous),
+                                        &snapshot,
+                                        None,
+                                        recent_pinyin_edit,
+                                    );
+                                }
+                            }
+                        }
                         last_snapshot = Some(snapshot);
                         thread::sleep(self.interval);
                         continue;
@@ -324,6 +339,22 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
+                    if self.debug.load(Ordering::Relaxed)
+                        && (transition != SnapshotTransition::Ignore
+                            || last_snapshot
+                                .as_ref()
+                                .map_or(true, |previous| trace_state_changed(previous, &snapshot)))
+                    {
+                        if let Some(logger) = self.event_logger.as_deref() {
+                            append_poll_trace(
+                                logger,
+                                last_snapshot.as_ref(),
+                                &snapshot,
+                                Some(transition),
+                                recent_pinyin_edit,
+                            );
+                        }
+                    }
                     if transition == SnapshotTransition::Emit {
                         print_snapshot(
                             &snapshot,
@@ -2366,6 +2397,70 @@ fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
             .all(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
 }
 
+/// Fields that make a poll worth tracing: anything that can influence the
+/// transition decision. Caret rect is included in the trace payload but not
+/// here, because it can toggle with caret blinking and would flood the log.
+fn trace_state_changed(previous: &ForegroundSnapshot, current: &ForegroundSnapshot) -> bool {
+    previous.foreground_hwnd != current.foreground_hwnd
+        || previous.focus_hwnd != current.focus_hwnd
+        || previous.focus_class != current.focus_class
+        || previous.foreground_title != current.foreground_title
+        || previous.ime_mode != current.ime_mode
+        || previous.text_snapshot.source != current.text_snapshot.source
+        || previous.text_snapshot.line_text != current.text_snapshot.line_text
+        || previous.text_snapshot.line_index != current.text_snapshot.line_index
+        || previous.text_snapshot.document_len_utf16 != current.text_snapshot.document_len_utf16
+        || previous.text_snapshot.selection_start_utf16
+            != current.text_snapshot.selection_start_utf16
+        || previous.text_snapshot.selection_end_utf16 != current.text_snapshot.selection_end_utf16
+        || previous.text_snapshot.line_cursor_chars != current.text_snapshot.line_cursor_chars
+}
+
+fn trace_snapshot_value(snapshot: &ForegroundSnapshot) -> serde_json::Value {
+    let text = &snapshot.text_snapshot;
+    serde_json::json!({
+        "ime": snapshot.ime_mode.map(|mode| mode.to_string()),
+        "fg": snapshot.foreground_hwnd,
+        "focus": snapshot.focus_hwnd,
+        "class": snapshot.focus_class,
+        "title": snapshot.foreground_title,
+        "caret": [
+            snapshot.caret_left,
+            snapshot.caret_top,
+            snapshot.caret_right,
+            snapshot.caret_bottom
+        ],
+        "source": text.source,
+        "line": text.line_text,
+        "line_index": text.line_index,
+        "cursor_chars": text.line_cursor_chars,
+        "cursor_utf16": text.line_cursor_utf16,
+        "sel_start": text.selection_start_utf16,
+        "sel_end": text.selection_end_utf16,
+        "doc_len": text.document_len_utf16,
+    })
+}
+
+fn append_poll_trace(
+    logger: &EventLogger,
+    previous: Option<&ForegroundSnapshot>,
+    current: &ForegroundSnapshot,
+    transition: Option<SnapshotTransition>,
+    recent_pinyin_edit: Option<(usize, usize)>,
+) {
+    let trace = serde_json::json!({
+        "process": current.process_name,
+        "class": current.focus_class,
+        "transition": transition
+            .map(|value| format!("{value:?}"))
+            .unwrap_or_else(|| "composing_skip".to_string()),
+        "recent_pinyin_edit": recent_pinyin_edit,
+        "prev": previous.map(trace_snapshot_value),
+        "cur": trace_snapshot_value(current),
+    });
+    let _ = logger.append_trace(&trace);
+}
+
 fn emit_watcher_event(
     event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
@@ -3903,6 +3998,27 @@ mod tests {
             super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
             super::SnapshotTransition::Ignore
         );
+    }
+
+    #[test]
+    fn traces_only_changed_polls() {
+        let base = snapshot("abc");
+        assert!(!super::trace_state_changed(&base, &base));
+
+        let mut moved = base.clone();
+        moved.text_snapshot.line_cursor_chars = 2;
+        moved.text_snapshot.selection_start_utf16 = 2;
+        moved.text_snapshot.selection_end_utf16 = 2;
+        assert!(super::trace_state_changed(&base, &moved));
+
+        // Caret blinking must not flood the trace.
+        let mut caret_only = base.clone();
+        caret_only.caret_left = 99;
+        assert!(!super::trace_state_changed(&base, &caret_only));
+
+        let mut ime = base.clone();
+        ime.ime_mode = Some(InputMode::Chinese);
+        assert!(super::trace_state_changed(&base, &ime));
     }
 
     #[test]
