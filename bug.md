@@ -638,6 +638,51 @@ class=Chrome_WidgetWin_1 pattern=no                                        ← �
 
 136 项测试全部通过。
 
+---
+
+## Bug 12：ZCode/Chromium 中方向键移动被 UIA 组合信号误拦
+
+**日期**：2026-11-28
+
+### 现象
+
+在 ZCode 输入框里，字符串 `测试在中文字符串中abcdefg移动光标` 的 `abcdefg` 附近
+移动光标不产生事件；记事本同场景正常。用户必须点击该行后才恢复触发。
+
+### 根因
+
+Bug 11 补充加入的 UIA TextEdit 组合检查对**所有来源**生效。Chromium/Electron 的
+TextEdit provider 在组合提交后仍返回非空的 `GetActiveComposition`（假阳性），
+把本应 Emit 的光标移动降级为 Ignore。
+
+日志现场（17:30:19.988–17:30:22.911）：
+
+```
+Ignore  uia_composition=true   cur 17→16  line="测试在中文字符串中abcdefg光标"
+Ignore  uia_composition=true   cur 16→15
+...
+Ignore  uia_composition=true   cur 11→10
+Emit    uia_composition=false  cur 9→8
+```
+
+同一时刻候选窗检测判定为“非组合”（否则会走 composing_skip），说明 UIA 信号与
+实际组合状态不符。
+
+### 修复
+
+- `uia_composition_check_needed` 增加 `source == "win32_edit"` 条件：UIA 组合检查
+  只用于探针验证过的 RichEdit（记事本）；Chromium/UIA 来源继续用候选窗 + 文本启发式。
+- 回归测试补充 `uia_text_pattern` 来源返回 false 的断言。
+
+### 验证
+
+```bash
+cd src-tauri && cargo test
+```
+
+136 项测试全部通过。ZCode 中 `abcdefg` 附近移动光标恢复触发；记事本行为不变。
+
+
 
 
 

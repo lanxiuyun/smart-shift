@@ -1540,8 +1540,15 @@ fn is_uia_composition_active(hwnd: HWND) -> bool {
 /// Chinese-mode caret touching a pinyin run that the time heuristics might
 /// mistake for committed text. This keeps cross-process UIA calls out of normal
 /// caret movement.
+///
+/// Limited to `win32_edit` (RichEdit verified with an IME probe). Chromium's
+/// TextEdit provider keeps reporting a non-empty composition range after the
+/// composition is committed, which swallowed every caret move in ZCode/Electron
+/// editors (2026-11-28 Bug 12). Those sources rely on the candidate-window check
+/// and the text heuristics instead.
 fn uia_composition_check_needed(snapshot: &ForegroundSnapshot) -> bool {
-    snapshot.ime_mode != Some(InputMode::English)
+    snapshot.text_snapshot.source == "win32_edit"
+        && snapshot.ime_mode != Some(InputMode::English)
         && pinyin_run_at_caret(
             &snapshot.text_snapshot.line_text,
             snapshot.text_snapshot.line_cursor_chars,
@@ -4035,6 +4042,12 @@ mod tests {
         outside.text_snapshot.line_cursor_chars = 7;
         outside.text_snapshot.line_cursor_utf16 = 7;
         assert!(!super::uia_composition_check_needed(&outside));
+
+        // Chromium's TextEdit provider reports stale compositions after commit,
+        // so the UIA check stays limited to verified native edit controls.
+        let mut chromium = composing.clone();
+        chromium.text_snapshot.source = "uia_text_pattern";
+        assert!(!super::uia_composition_check_needed(&chromium));
     }
 
     #[test]
