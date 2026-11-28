@@ -766,6 +766,23 @@ cd src-tauri && cargo test
 > 说明：这改变了此前“删除一律不触发”的规则，`AGENTS.md` 与
 > `docs/watcher-behavior.md` 已同步为“删除例外”。
 
+### 补充：删除最后一个小写字母落到汉字旁时也要切换
+
+`中中中中eeeee中中中` 逐个退格：删到英文区域会切英文（正确），但继续退格删掉
+最后一个 `e`、光标落回汉字旁时没有切回中文。原因是删除的是小写字母，被
+“与拼音编辑无法区分”的规则整段挡掉。
+
+修正：删除小写字母/撇号时，只有**光标附近仍存在拼音块**才抑制；若删完该段后
+已无拼音块（如最后一个小写字母被删、旁边是汉字），按普通删除例外重新分类。
+
+新增测试：
+
+- `emits_when_deleting_last_latin_letter_next_to_cjk`
+- `suppresses_lowercase_deletion_inside_pinyin_run`
+
+141 项测试全部通过。
+
+
 
 
 

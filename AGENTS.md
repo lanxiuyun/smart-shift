@@ -341,10 +341,11 @@ switch. When the new caret is directly adjacent to a language token on the right
 mode differs from the current IME mode, the watcher re-classifies as if the caret had been moved
 there. All other text input remains suppressed.
 
-**Deletion exception:** deleting non-pinyin text at the caret normally stays suppressed, but when
-the deletion leaves the caret in a context that needs the other language, the watcher re-classifies
-as if the caret had been moved there. Deleting lowercase ASCII or apostrophes stays suppressed
-because it is indistinguishable from editing a pinyin composition.
+**Deletion exception:** deleting at the caret normally stays suppressed, but when the deletion
+leaves the caret in a context that needs the other language, the watcher re-classifies as if the
+caret had been moved there. Deleting lowercase ASCII or apostrophes is suppressed only while a
+pinyin run still touches the caret (indistinguishable from editing a composition); once that run
+is gone the deletion may re-classify.
 
 
 ### Ambiguity and Weak Signal Protection

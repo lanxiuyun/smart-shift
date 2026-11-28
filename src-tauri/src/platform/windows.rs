@@ -733,11 +733,11 @@ fn is_whitespace_insertion_at_caret(previous: &TextSnapshot, current: &TextSnaps
 }
 
 /// Deleting at the caret is normally an edit and never triggers. The exception,
-/// symmetric to the whitespace rule: the deletion removes non-pinyin text and
-/// the caret lands in a different-language context, so the decision is
-/// re-evaluated as if the caret had been moved there. Deleting lowercase ASCII /
-/// apostrophes stays suppressed because it is indistinguishable from editing a
-/// pinyin composition.
+/// symmetric to the whitespace rule: the deletion leaves the caret in a
+/// different-language context, so the decision is re-evaluated as if the caret
+/// had been moved there. Deleting lowercase ASCII / apostrophes stays suppressed
+/// while a pinyin run still touches the caret (indistinguishable from editing a
+/// composition); once that run is gone the deletion may re-classify.
 fn deletion_switches_mode(
     previous: &TextSnapshot,
     current: &TextSnapshot,
@@ -787,7 +787,12 @@ fn is_caret_deletion(previous: &TextSnapshot, current: &TextSnapshot) -> bool {
     }
 
     let is_pinyin_char = |ch: char| ch.is_ascii_lowercase() || ch == '\'';
-    if removed.iter().all(|&ch| is_pinyin_char(ch)) {
+    // A lowercase deletion is only ambiguous while a pinyin run still touches
+    // the caret. If the run is gone (e.g. deleting the last letter next to CJK),
+    // it cannot be a composition edit and may re-classify like a caret move.
+    if removed.iter().all(|&ch| is_pinyin_char(ch))
+        && pinyin_run_at_caret(&current.line_text, current.line_cursor_chars).is_some()
+    {
         return false;
     }
 
@@ -4651,6 +4656,58 @@ mod tests {
         current.text_snapshot.selection_end_utf16 = 3;
         current.text_snapshot.line_cursor_utf16 = 3;
         current.text_snapshot.line_cursor_chars = 3;
+        current.ime_mode = Some(InputMode::Chinese);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::SuppressedTextEdit
+        );
+    }
+
+    #[test]
+    fn emits_when_deleting_last_latin_letter_next_to_cjk() {
+        // "中e" with the caret after e: Backspace removes the last letter and the
+        // caret lands after 中. No pinyin run remains, so it is a relocation.
+        let mut previous = snapshot("中e");
+        previous.text_snapshot.document_len_utf16 = 2;
+        previous.text_snapshot.selection_start_utf16 = 2;
+        previous.text_snapshot.selection_end_utf16 = 2;
+        previous.text_snapshot.line_cursor_utf16 = 2;
+        previous.text_snapshot.line_cursor_chars = 2;
+        previous.ime_mode = Some(InputMode::English);
+
+        let mut current = snapshot("中");
+        current.text_snapshot.document_len_utf16 = 1;
+        current.text_snapshot.selection_start_utf16 = 1;
+        current.text_snapshot.selection_end_utf16 = 1;
+        current.text_snapshot.line_cursor_utf16 = 1;
+        current.text_snapshot.line_cursor_chars = 1;
+        current.ime_mode = Some(InputMode::English);
+
+        assert_eq!(
+            super::classify_snapshot_transition_with_state(Some(&previous), &current, false),
+            super::SnapshotTransition::Emit
+        );
+    }
+
+    #[test]
+    fn suppresses_lowercase_deletion_inside_pinyin_run() {
+        // "中zhon" -> "中zho": a pinyin run still touches the caret, so this is
+        // a composition edit and must stay suppressed.
+        let mut previous = snapshot("中zhon");
+        previous.text_snapshot.document_len_utf16 = 5;
+        previous.text_snapshot.selection_start_utf16 = 5;
+        previous.text_snapshot.selection_end_utf16 = 5;
+        previous.text_snapshot.line_cursor_utf16 = 5;
+        previous.text_snapshot.line_cursor_chars = 5;
+        previous.ime_mode = Some(InputMode::Chinese);
+
+        let mut current = snapshot("中zho");
+        current.text_snapshot.document_len_utf16 = 4;
+        current.text_snapshot.selection_start_utf16 = 4;
+        current.text_snapshot.selection_end_utf16 = 4;
+        current.text_snapshot.line_cursor_utf16 = 4;
+        current.text_snapshot.line_cursor_chars = 4;
         current.ime_mode = Some(InputMode::Chinese);
 
         assert_eq!(
