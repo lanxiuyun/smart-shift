@@ -272,17 +272,13 @@ impl SmartShiftApp {
                     self.shared.watcher_control.toggle_paused();
                 }
 
+                let mut debug_enabled = debug;
                 if ui
-                    .button(if debug {
-                        texts.debug_on
-                    } else {
-                        texts.debug_off
-                    })
-                    .clicked()
+                    .checkbox(&mut debug_enabled, texts.debug_details)
+                    .changed()
                 {
-                    let enabled = !debug;
-                    self.shared.debug_mode.store(enabled, Ordering::Relaxed);
-                    self.config_edit.debug_mode = enabled;
+                    self.shared.debug_mode.store(debug_enabled, Ordering::Relaxed);
+                    self.config_edit.debug_mode = debug_enabled;
                     self.save_config_edit();
                 }
 
