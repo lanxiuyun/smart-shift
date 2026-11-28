@@ -1,7 +1,7 @@
 # Smart Shift 开发计划（活路线图）
 
 > 只记录**当前定位、架构决策与未完成计划**。已完成的工作见 git 历史，Bug 记录见 `bug.md`，
-> watcher 行为细节见 `docs/watcher-behavior.md`，开发者约定见 `AGENTS.md`。
+> 验收状态与验收方法见 `docs/acceptance.md`，watcher 行为细节见 `docs/watcher-behavior.md`，开发者约定见 `AGENTS.md`。
 
 ## 产品定位
 
