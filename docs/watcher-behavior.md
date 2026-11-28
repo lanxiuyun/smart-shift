@@ -235,17 +235,23 @@ decision.mode.is_none()
 
 日志目录：`%LOCALAPPDATA%\smart-shift\logs`
 
+**日志文件是唯一诊断依据**（用户报 bug 时附上当天文件）；UI 只显示路径，终端是开发视图。
+
 - `YYYY-MM-DD.log`：JSONL，每天一个文件，启动时清理 7 天前的日志。
   - `kind: "event"`：每次 watcher **Emit** 一条，字段见
-    `logger.rs::watcher_event_value`（debug 模式才带窗口/光标等详情）。
+    `logger.rs::watcher_event_value`。详情字段（窗口/光标/选区/文档长度等）**始终写入**，
+    不再随 debug 变成 null。
   - `kind: "trace"`：逐轮快照，**仅 debug 模式**写入。只在快照状态发生变化或
     transition 不是纯 `Ignore` 时记录，包含 `prev` / `cur` 快照、`transition`、
     `composing`、`recent_pinyin_edit` 等，被忽略的轮次也能看到原因。
+  - `kind: "extension"`：VS Code 扩展的调试行（原先只显示在 UI）。
 - `error.log`：UI 启动失败等不可恢复错误。
-- Logs 标签页：内存中最近 100 条实时事件、当天文件路径、「打开日志目录」按钮。
+- 终端：非 debug 只打印实际切换/保持的 Emit 块；debug 追加每个记录轮次的一行
+  `[trace]`，方便不打开文件时直接观察。
+- Logs 标签页：当天文件路径、「打开日志目录」、「复制日志路径」。
 
 排查“光标移动了但没有触发事件”：在 Config 打开 debug → 复现 → 在当天日志里找
-`kind: "trace"` 对应时间段的 `prev` / `cur` / `transition`，不需要再临时加 trace。
+`kind: "trace"` 对应时间段的 `prev` / `cur` / `transition`。
 
 caret 矩形不参与“状态变化”判定（会随光标闪烁抖动），但仍会写进 trace 的 `cur` 快照，
 需要时可直接查看。

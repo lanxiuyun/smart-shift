@@ -1,7 +1,6 @@
 use crate::classifier::{classify, Decision};
 use crate::config::AppConfig;
 use crate::context::LineContext;
-use crate::events::WatcherEventSink;
 use crate::ime::InputMode;
 use crate::logger::EventLogger;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -146,7 +145,6 @@ pub struct WatcherEvent {
     pub preserved: bool,
     pub reason: String,
     pub error: Option<String>,
-    pub debug: bool,
     pub window_title: Option<String>,
     pub process_name: Option<String>,
     pub focus_class: Option<String>,
@@ -164,7 +162,6 @@ pub struct ForegroundWatcher {
     interval: Duration,
     debug: Arc<AtomicBool>,
     app_config: Arc<RwLock<AppConfig>>,
-    event_sink: Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<Arc<EventLogger>>,
 }
 
@@ -187,14 +184,12 @@ impl ForegroundWatcher {
         interval_ms: u64,
         debug: Arc<AtomicBool>,
         app_config: Arc<RwLock<AppConfig>>,
-        event_sink: Option<Arc<dyn WatcherEventSink>>,
         event_logger: Option<Arc<EventLogger>>,
     ) -> Self {
         Self {
             interval: Duration::from_millis(interval_ms.max(50)),
             debug,
             app_config,
-            event_sink,
             event_logger,
         }
     }
@@ -249,11 +244,18 @@ impl ForegroundWatcher {
                         continue;
                     }
 
-                    // Emit VS Code extension debug events to the UI
-                    if let Some(event_sink) = &self.event_sink {
-                        let events = take_vscode_recent_events();
-                        if !events.is_empty() {
-                            event_sink.vscode_events(events);
+                    // Extension debug lines go to the log file (and terminal in debug).
+                    let extension_events = take_vscode_recent_events();
+                    if !extension_events.is_empty() {
+                        if self.debug.load(Ordering::Relaxed) {
+                            for event in &extension_events {
+                                println!("{}[vscode]{} {}", COLOR_DIM, STYLE_RESET, event);
+                            }
+                        }
+                        if let Some(logger) = self.event_logger.as_deref() {
+                            for event in extension_events {
+                                let _ = logger.append_extension_event(&event);
+                            }
                         }
                     }
 
@@ -312,8 +314,9 @@ impl ForegroundWatcher {
                     let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
+                    let debug = self.debug.load(Ordering::Relaxed);
                     if composing {
-                        if self.debug.load(Ordering::Relaxed) {
+                        if debug {
                             if let (Some(logger), Some(previous)) =
                                 (self.event_logger.as_deref(), last_snapshot.as_ref())
                             {
@@ -323,6 +326,11 @@ impl ForegroundWatcher {
                                         Some(previous),
                                         &snapshot,
                                         None,
+                                        recent_pinyin_edit,
+                                    );
+                                    print_trace_line(
+                                        &snapshot,
+                                        "composing_skip",
                                         recent_pinyin_edit,
                                     );
                                 }
@@ -339,12 +347,12 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
-                    if self.debug.load(Ordering::Relaxed)
+                    let trace_poll = debug
                         && (transition != SnapshotTransition::Ignore
                             || last_snapshot
                                 .as_ref()
-                                .map_or(true, |previous| trace_state_changed(previous, &snapshot)))
-                    {
+                                .map_or(true, |previous| trace_state_changed(previous, &snapshot)));
+                    if trace_poll {
                         if let Some(logger) = self.event_logger.as_deref() {
                             append_poll_trace(
                                 logger,
@@ -354,12 +362,18 @@ impl ForegroundWatcher {
                                 recent_pinyin_edit,
                             );
                         }
+                        if transition != SnapshotTransition::Emit {
+                            print_trace_line(
+                                &snapshot,
+                                &format!("{transition:?}"),
+                                recent_pinyin_edit,
+                            );
+                        }
                     }
                     if transition == SnapshotTransition::Emit {
                         print_snapshot(
                             &snapshot,
-                            self.debug.load(Ordering::Relaxed),
-                            &self.event_sink,
+                            debug,
                             self.event_logger.as_deref(),
                         );
                     }
@@ -408,11 +422,18 @@ impl ForegroundWatcher {
                         continue;
                     }
 
-                    // Emit VS Code extension debug events to the UI
-                    if let Some(event_sink) = &self.event_sink {
-                        let events = take_vscode_recent_events();
-                        if !events.is_empty() {
-                            event_sink.vscode_events(events);
+                    // Extension debug lines go to the log file (and terminal in debug).
+                    let extension_events = take_vscode_recent_events();
+                    if !extension_events.is_empty() {
+                        if self.debug.load(Ordering::Relaxed) {
+                            for event in &extension_events {
+                                println!("{}[vscode]{} {}", COLOR_DIM, STYLE_RESET, event);
+                            }
+                        }
+                        if let Some(logger) = self.event_logger.as_deref() {
+                            for event in extension_events {
+                                let _ = logger.append_extension_event(&event);
+                            }
                         }
                     }
 
@@ -435,7 +456,6 @@ impl ForegroundWatcher {
                         print_snapshot(
                             &snapshot,
                             self.debug.load(Ordering::Relaxed),
-                            &self.event_sink,
                             self.event_logger.as_deref(),
                         );
                     }
@@ -2104,10 +2124,37 @@ fn uia_line_index(
     }
 }
 
+/// One-line per-poll trace for the developer console. Only printed in debug
+/// mode; the log file always carries the full record.
+fn print_trace_line(
+    snapshot: &ForegroundSnapshot,
+    decision: &str,
+    recent_pinyin_edit: Option<(usize, usize)>,
+) {
+    let edit = &snapshot.text_snapshot;
+    println!(
+        "{}[trace]{} {:<18} {:<14} \"{}\"  cursor={} sel=({},{}) doc={} ime={} edit={:?}",
+        COLOR_DIM,
+        STYLE_RESET,
+        decision,
+        if snapshot.process_name.is_empty() {
+            "unknown"
+        } else {
+            &snapshot.process_name
+        },
+        truncate_chars(&edit.line_text, 80),
+        edit.line_cursor_chars,
+        edit.selection_start_utf16,
+        edit.selection_end_utf16,
+        edit.document_len_utf16,
+        format_mode(snapshot.ime_mode),
+        recent_pinyin_edit,
+    );
+}
+
 fn print_snapshot(
     snapshot: &ForegroundSnapshot,
     debug: bool,
-    event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
 ) {
     println!();
@@ -2173,7 +2220,7 @@ fn print_snapshot(
             );
         }
 
-        print_snapshot_decision(snapshot, debug, event_sink, event_logger);
+        print_snapshot_decision(snapshot, debug, event_logger);
     } else {
         println!("{}Line{}     unsupported", COLOR_YELLOW, STYLE_RESET);
         println!(
@@ -2193,7 +2240,6 @@ fn print_snapshot(
         }
 
         emit_watcher_event(
-            event_sink,
             event_logger,
             WatcherEvent {
                 line_text: String::new(),
@@ -2204,12 +2250,11 @@ fn print_snapshot(
                 preserved: false,
                 reason: "text_unsupported".to_string(),
                 error: None,
-                debug,
-                window_title: if debug { Some(snapshot.foreground_title.clone()) } else { None },
-                process_name: if debug { Some(snapshot.process_name.clone()) } else { None },
-                focus_class: if debug { Some(snapshot.focus_class.clone()) } else { None },
-                ime_error: if debug { snapshot.ime_error.clone() } else { None },
-                caret: if debug { Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)) } else { None },
+                window_title: Some(snapshot.foreground_title.clone()),
+                process_name: Some(snapshot.process_name.clone()),
+                focus_class: Some(snapshot.focus_class.clone()),
+                ime_error: snapshot.ime_error.clone(),
+                caret: Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)),
                 doc_len: None,
                 selection_start: None,
                 selection_end: None,
@@ -2224,7 +2269,6 @@ fn print_snapshot(
 fn print_snapshot_decision(
     snapshot: &ForegroundSnapshot,
     debug: bool,
-    event_sink: &Option<Arc<dyn WatcherEventSink>>,
     event_logger: Option<&EventLogger>,
 ) {
     let edit = &snapshot.text_snapshot;
@@ -2251,7 +2295,6 @@ fn print_snapshot_decision(
                 );
 
                 emit_watcher_event(
-                    event_sink,
                     event_logger,
                     WatcherEvent {
                         line_text: edit.line_text.clone(),
@@ -2262,18 +2305,17 @@ fn print_snapshot_decision(
                         preserved: true,
                         reason: format!("{}", decision.reason),
                         error: None,
-                        debug,
-                        window_title: if debug { Some(snapshot.foreground_title.clone()) } else { None },
-                        process_name: if debug { Some(snapshot.process_name.clone()) } else { None },
-                        focus_class: if debug { Some(snapshot.focus_class.clone()) } else { None },
-                        ime_error: if debug { snapshot.ime_error.clone() } else { None },
-                        caret: if debug { Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)) } else { None },
-                        doc_len: if debug { Some(edit.document_len_utf16) } else { None },
-                        selection_start: if debug { Some(edit.selection_start_utf16) } else { None },
-                        selection_end: if debug { Some(edit.selection_end_utf16) } else { None },
-                        line_number: if debug { Some(edit.line_index) } else { None },
-                        cursor_utf16: if debug { Some(edit.line_cursor_utf16) } else { None },
-                        cursor_chars: if debug { Some(edit.line_cursor_chars) } else { None },
+                        window_title: Some(snapshot.foreground_title.clone()),
+                        process_name: Some(snapshot.process_name.clone()),
+                        focus_class: Some(snapshot.focus_class.clone()),
+                        ime_error: snapshot.ime_error.clone(),
+                        caret: Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)),
+                        doc_len: Some(edit.document_len_utf16),
+                        selection_start: Some(edit.selection_start_utf16),
+                        selection_end: Some(edit.selection_end_utf16),
+                        line_number: Some(edit.line_index),
+                        cursor_utf16: Some(edit.line_cursor_utf16),
+                        cursor_chars: Some(edit.line_cursor_chars),
                     },
                 );
                 return;
@@ -2305,7 +2347,6 @@ fn print_snapshot_decision(
             };
 
             emit_watcher_event(
-                event_sink,
                 event_logger,
                 WatcherEvent {
                     line_text: edit.line_text.clone(),
@@ -2316,18 +2357,17 @@ fn print_snapshot_decision(
                     preserved: false,
                     reason: format!("{}", decision.reason),
                     error,
-                    debug,
-                    window_title: if debug { Some(snapshot.foreground_title.clone()) } else { None },
-                    process_name: if debug { Some(snapshot.process_name.clone()) } else { None },
-                    focus_class: if debug { Some(snapshot.focus_class.clone()) } else { None },
-                    ime_error: if debug { snapshot.ime_error.clone() } else { None },
-                    caret: if debug { Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)) } else { None },
-                    doc_len: if debug { Some(edit.document_len_utf16) } else { None },
-                    selection_start: if debug { Some(edit.selection_start_utf16) } else { None },
-                    selection_end: if debug { Some(edit.selection_end_utf16) } else { None },
-                    line_number: if debug { Some(edit.line_index) } else { None },
-                    cursor_utf16: if debug { Some(edit.line_cursor_utf16) } else { None },
-                    cursor_chars: if debug { Some(edit.line_cursor_chars) } else { None },
+                    window_title: Some(snapshot.foreground_title.clone()),
+                    process_name: Some(snapshot.process_name.clone()),
+                    focus_class: Some(snapshot.focus_class.clone()),
+                    ime_error: snapshot.ime_error.clone(),
+                    caret: Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)),
+                    doc_len: Some(edit.document_len_utf16),
+                    selection_start: Some(edit.selection_start_utf16),
+                    selection_end: Some(edit.selection_end_utf16),
+                    line_number: Some(edit.line_index),
+                    cursor_utf16: Some(edit.line_cursor_utf16),
+                    cursor_chars: Some(edit.line_cursor_chars),
                 },
             );
         }
@@ -2350,7 +2390,6 @@ fn print_snapshot_decision(
             );
 
             emit_watcher_event(
-                event_sink,
                 event_logger,
                 WatcherEvent {
                     line_text: edit.line_text.clone(),
@@ -2361,18 +2400,17 @@ fn print_snapshot_decision(
                     preserved: false,
                     reason: "classification_unavailable".to_string(),
                     error: Some(format!("cursor={cursor} text_len={text_len}")),
-                    debug,
-                    window_title: if debug { Some(snapshot.foreground_title.clone()) } else { None },
-                    process_name: if debug { Some(snapshot.process_name.clone()) } else { None },
-                    focus_class: if debug { Some(snapshot.focus_class.clone()) } else { None },
-                    ime_error: if debug { snapshot.ime_error.clone() } else { None },
-                    caret: if debug { Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)) } else { None },
-                    doc_len: if debug { Some(edit.document_len_utf16) } else { None },
-                    selection_start: if debug { Some(edit.selection_start_utf16) } else { None },
-                    selection_end: if debug { Some(edit.selection_end_utf16) } else { None },
-                    line_number: if debug { Some(edit.line_index) } else { None },
-                    cursor_utf16: if debug { Some(edit.line_cursor_utf16) } else { None },
-                    cursor_chars: if debug { Some(edit.line_cursor_chars) } else { None },
+                    window_title: Some(snapshot.foreground_title.clone()),
+                    process_name: Some(snapshot.process_name.clone()),
+                    focus_class: Some(snapshot.focus_class.clone()),
+                    ime_error: snapshot.ime_error.clone(),
+                    caret: Some(format!("hwnd=0x{:X} rect=({}, {}, {}, {})", snapshot.caret_hwnd, snapshot.caret_left, snapshot.caret_top, snapshot.caret_right, snapshot.caret_bottom)),
+                    doc_len: Some(edit.document_len_utf16),
+                    selection_start: Some(edit.selection_start_utf16),
+                    selection_end: Some(edit.selection_end_utf16),
+                    line_number: Some(edit.line_index),
+                    cursor_utf16: Some(edit.line_cursor_utf16),
+                    cursor_chars: Some(edit.line_cursor_chars),
                 },
             );
         }
@@ -2461,14 +2499,7 @@ fn append_poll_trace(
     let _ = logger.append_trace(&trace);
 }
 
-fn emit_watcher_event(
-    event_sink: &Option<Arc<dyn WatcherEventSink>>,
-    event_logger: Option<&EventLogger>,
-    event: WatcherEvent,
-) {
-    if let Some(event_sink) = event_sink {
-        event_sink.watcher_event(event.clone());
-    }
+fn emit_watcher_event(event_logger: Option<&EventLogger>, event: WatcherEvent) {
     if let Some(event_logger) = event_logger {
         let _ = event_logger.append_event(&event);
     }

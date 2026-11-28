@@ -134,10 +134,9 @@ Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as
 ├── src-tauri/                    # Rust desktop application (legacy directory name)
 │   ├── src/
 │   │   ├── main.rs               # Entry point (GUI subsystem on Windows release)
-│   │   ├── lib.rs                # Startup, SharedState, watcher thread, event sink
+│   │   ├── lib.rs                # Startup, SharedState, watcher thread
 │   │   ├── ui.rs                 # eframe App, egui panel, tray menu, viewport commands
 │   │   ├── acceptance.rs         # Algorithm acceptance page and sample editors
-│   │   ├── events.rs             # WatcherEventSink trait (UI/engine boundary)
 │   │   ├── config.rs             # AppConfig + JSON persistence + legacy migration
 │   │   ├── i18n.rs               # Chinese/English UI strings
 │   │   ├── classifier.rs         # Chinese/English classification logic
@@ -269,10 +268,10 @@ Or from the repository root: `pnpm test`.
 
 1. **Rule layer** (`classifier.rs` + `context.rs`): pure logic, platform-agnostic.
 2. **Platform layer** (`platform/windows.rs`): Win32/UIA interaction, IME control, text extraction, watcher loop.
-3. **Integration layer** (`lib.rs`): startup, single-instance mutex, config load, watcher thread with panic guard, `SharedState`, `WatcherEventSink` implementation.
+3. **Integration layer** (`lib.rs`): startup, single-instance mutex, config load, watcher thread with panic guard, `SharedState`.
 4. **UI layer** (`ui.rs`): eframe app, tray menu, egui panel, close-to-tray behavior.
 
-`events.rs` contains only the `WatcherEventSink` trait. The watcher emits through this trait; `lib.rs` pushes events into `SharedState` and requests an egui repaint. The engine never imports egui or tray types.
+The engine writes its own log records through `EventLogger` and never imports egui or tray types. The UI does not display watcher events; the daily JSONL file is the diagnostic source of truth, and the terminal prints a developer-facing mirror (per-poll trace lines in debug mode).
 
 ### Text Snapshot Sources (Priority Order)
 
@@ -298,15 +297,16 @@ The watcher uses `ImmGetCompositionStringW` with `GCS_COMPSTR`. When composition
 ```
 ForegroundWatcher::run_until_controlled
   └── capture_foreground_snapshot
-        └── is_ime_composing? → skip if true
-              └── classify_snapshot_transition_with_state
+        └── is_ime_composing / candidate-window visible? → skip if true
+              └── classify_snapshot_transition
                     └── looks_like_typing? → suppress if true
                           └── classify_snapshot / should_preserve_current_mode / maybe_switch_watcher_mode
                                 └── emit_watcher_event
-                                      ├── WatcherEventSink::watcher_event
-                                      │     └── SharedState feed + egui Context::request_repaint
-                                      └── EventLogger::append_event
-                                            └── SmartShiftApp::ui renders the live log
+                                      └── EventLogger::append_event   (kind="event")
+                                            └── daily JSONL file
+                                └── debug trace (state changes / non-Ignore)
+                                      ├── EventLogger::append_trace   (kind="trace")
+                                      └── console one-liner
 ```
 
 ---
@@ -385,7 +385,7 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
 - **Tray menu**: `Open`, `Pause / Resume`, `Quit`.
 - **Close button**: hides the window while the tray exists; exits if tray creation failed.
 - **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
-- **Panel tabs**: Runtime, Config, Acceptance, Logs. `--show` opens on Acceptance; opening from the tray starts on Runtime.
+- **Panel tabs**: Runtime, Config, Acceptance, Logs. `--show` opens on Acceptance; opening from the tray starts on Runtime. The Logs tab only shows today's log path with "open folder" and "copy path" actions; the live event list was removed because the log file is the single diagnostic artifact (users attach it to bug reports) and the terminal is the developer view.
 - **Acceptance page**: three editable mixed Chinese/English samples. Moving or clicking the cursor updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
 - **Runtime refresh**: current IME mode is sampled once per second only while the window is visible.
 - **Configuration**: saved to JSON immediately on Save/Reset. Debug toggling also persists. Poll interval changes take effect after restart.
@@ -426,7 +426,7 @@ Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri 
 - Microsoft Pinyin compatibility requires the conversion-mode path (`IME_CMODE_NATIVE`), not only IMM open status.
 - The classifier uses adjacent-first, left-bias resolution; neutral separators only affect adjacency. `NoSignal` and `NoNearbySignal` must preserve the current mode, never force Chinese.
 - Never slice a `&str` by a character count. Convert character offsets to UTF-16 with `utf16_len_of_char_prefix` (or use `char_indices`) before taking lengths; CJK text makes byte and character offsets diverge.
-- `WatcherEvent` is emitted on every watcher trigger; when adding fields, update the logger (`logger.rs`) and the egui renderer (`ui.rs`).
+- `WatcherEvent` is written on every watcher trigger (Emit); when adding fields, update the logger (`logger.rs`). Debug mode additionally writes per-poll `kind:"trace"` records with `prev`/`cur` snapshots and prints one-line traces to the console; the UI does not render watcher events.
 - Keep the `windows` crate at 0.62 while wgpu 0.37 is in use; a 0.61 pin breaks `gpu-allocator`/`wgpu-hal` type compatibility.
 - `build.rs` embeds `icons/icon.ico` and version metadata with winresource. Keep `icon.ico`, `32x32.png`, and `128x128.png` in sync when changing the app icon.
 - `tray-icon` must be created on the thread running the event loop; `SmartShiftApp::new` is the correct place.

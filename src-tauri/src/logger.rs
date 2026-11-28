@@ -58,6 +58,18 @@ impl EventLogger {
         self.append_payload(&payload)
     }
 
+    /// Append a debug line coming from the VS Code extension. These used to be
+    /// shown in the UI; keeping them in the log file means extension problems
+    /// are still diagnosable from the file users send.
+    pub fn append_extension_event(&self, message: &str) -> Result<PathBuf, String> {
+        let payload = serde_json::json!({
+            "timestamp": self.timestamp()?,
+            "kind": "extension",
+            "message": message,
+        });
+        self.append_payload(&payload)
+    }
+
     fn timestamp(&self) -> Result<String, String> {
         local_now()
             .format(&Rfc3339)
@@ -162,7 +174,6 @@ fn watcher_event_value(event: &WatcherEvent) -> Value {
         "preserved": event.preserved,
         "reason": event.reason,
         "error": event.error,
-        "debug": event.debug,
         "window_title": event.window_title,
         "process_name": event.process_name,
         "focus_class": event.focus_class,
@@ -211,7 +222,6 @@ mod tests {
             preserved: false,
             reason: "neighbor_cjk".to_string(),
             error: None,
-            debug: false,
             window_title: None,
             process_name: None,
             focus_class: None,

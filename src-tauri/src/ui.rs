@@ -1,7 +1,7 @@
 use crate::acceptance::AcceptancePage;
 use crate::config::{self, AppConfig};
-use crate::i18n::{fill, Language, Texts};
-use crate::platform::windows::{WatcherEvent, WindowsImeController};
+use crate::i18n::{fill, Language};
+use crate::platform::windows::WindowsImeController;
 use crate::SharedState;
 use eframe::egui;
 use eframe::egui::{Color32, RichText};
@@ -366,79 +366,22 @@ impl SmartShiftApp {
         let language = self.config_edit.language;
         let texts = language.texts();
         card(ui, texts.logs_title, |ui| {
+            ui.label(RichText::new(texts.logs_hint).small().weak());
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button(texts.open_log_folder).clicked() {
                     self.open_log_folder();
                 }
-                if ui.button(texts.clear_live).clicked() {
-                    self.shared.clear_watcher_events();
-                }
-                if ui.button(texts.refresh).clicked() {
-                    self.refresh_runtime();
+                if ui.button(texts.copy_log_path).clicked() {
+                    ui.ctx().copy_text(self.log_file_path.clone());
                 }
             });
-
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(texts.today_file).small().strong());
                 ui.add(
                     egui::Label::new(RichText::new(&self.log_file_path).monospace().small()).wrap(),
                 );
             });
-
-            ui.add_space(6.0);
-            ui.label(RichText::new(texts.vscode_events_title).strong());
-            let vscode_events = self.shared.vscode_events();
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("vscode-events")
-                        .max_height(150.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if vscode_events.is_empty() {
-                                ui.label(RichText::new(texts.no_extension_events).small().weak());
-                            }
-                            for event in &vscode_events {
-                                ui.add(
-                                    egui::Label::new(RichText::new(event).monospace().small())
-                                        .wrap(),
-                                );
-                            }
-                        });
-                });
-
-            ui.add_space(8.0);
-            let watcher_events = self.shared.watcher_events();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(texts.event_log_title).strong());
-                ui.label(
-                    RichText::new(fill(texts.event_count, "count", watcher_events.len()))
-                        .small()
-                        .weak(),
-                );
-            });
-
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("watcher-events")
-                        .max_height(360.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if watcher_events.is_empty() {
-                                ui.label(RichText::new(texts.no_live_events).small().weak());
-                            }
-                            for event in &watcher_events {
-                                draw_event(ui, event, language);
-                            }
-                        });
-                });
         });
     }
 }
@@ -592,127 +535,6 @@ fn banner(
                 ui.add(egui::Label::new(RichText::new(line).color(text_color)).wrap());
             }
         });
-}
-
-fn draw_event(ui: &mut egui::Ui, event: &WatcherEvent, language: Language) {
-    let texts = language.texts();
-    let accent = if event.switched {
-        Color32::from_rgb(28, 140, 92)
-    } else if event.preserved {
-        Color32::from_rgb(212, 122, 36)
-    } else {
-        Color32::from_rgb(100, 116, 139)
-    };
-
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("[{}]", language.source_label(&event.source)))
-                        .small()
-                        .weak(),
-                );
-                let line = if event.line_text.is_empty() {
-                    texts.empty_line
-                } else {
-                    &event.line_text
-                };
-                ui.add(egui::Label::new(RichText::new(line).strong()).wrap());
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} -> {}",
-                        language.mode_label(event.current_mode.as_deref()),
-                        language.mode_label(event.target_mode.as_deref())
-                    ))
-                    .small(),
-                );
-                ui.label(
-                    RichText::new(language.reason_label(&event.reason))
-                        .small()
-                        .color(accent),
-                );
-                if event.switched {
-                    ui.label(RichText::new(texts.switched).small().strong().color(accent));
-                }
-                if event.preserved {
-                    ui.label(
-                        RichText::new(texts.preserved)
-                            .small()
-                            .strong()
-                            .color(accent),
-                    );
-                }
-            });
-
-            if let Some(error) = &event.error {
-                let message = fill(texts.error_prefix, "error", error);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(message)
-                            .small()
-                            .color(Color32::from_rgb(153, 27, 27)),
-                    )
-                    .wrap(),
-                );
-            }
-
-            if event.debug {
-                draw_event_debug(ui, event, texts);
-            }
-        });
-    ui.add_space(6.0);
-}
-
-fn draw_event_debug(ui: &mut egui::Ui, event: &WatcherEvent, texts: &Texts) {
-    let mut lines = Vec::new();
-    if let Some(value) = &event.window_title {
-        lines.push(fill(texts.debug_window, "value", value));
-    }
-    if let Some(value) = &event.process_name {
-        lines.push(fill(texts.debug_process, "value", value));
-    }
-    if let Some(value) = &event.focus_class {
-        lines.push(fill(texts.debug_focus_class, "value", value));
-    }
-    if let Some(value) = &event.caret {
-        lines.push(fill(texts.debug_caret, "value", value));
-    }
-    if let Some(value) = event.doc_len {
-        lines.push(fill(texts.debug_doc_len, "value", value));
-    }
-    if let (Some(start), Some(end)) = (event.selection_start, event.selection_end) {
-        let message = fill(texts.debug_selection, "start", start);
-        lines.push(fill(&message, "end", end));
-    }
-    if let Some(value) = event.line_number {
-        lines.push(fill(texts.debug_line, "value", value));
-    }
-    if let Some(value) = event.cursor_utf16 {
-        lines.push(fill(texts.debug_cursor_utf16, "value", value));
-    }
-    if let Some(value) = event.cursor_chars {
-        lines.push(fill(texts.debug_cursor_chars, "value", value));
-    }
-    if let Some(value) = &event.ime_error {
-        lines.push(fill(texts.debug_ime_error, "value", value));
-    }
-
-    if lines.is_empty() {
-        return;
-    }
-
-    ui.indent("event-debug", |ui| {
-        for line in lines {
-            ui.add(egui::Label::new(RichText::new(line).small().weak()).wrap());
-        }
-    });
 }
 
 fn create_tray(language: Language) -> Result<(TrayIcon, TrayMenu), String> {

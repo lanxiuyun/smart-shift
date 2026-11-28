@@ -3,33 +3,19 @@ mod classifier;
 mod config;
 mod context;
 mod diagnostics;
-mod events;
 mod i18n;
 mod ime;
 mod logger;
 mod platform;
 mod ui;
 
-use crate::events::WatcherEventSink;
 use crate::logger::EventLogger;
-use crate::platform::windows::{
-    ForegroundWatcher, TrayRuntimeControl, WatcherEvent, WindowsSingleInstance,
-};
-use std::collections::VecDeque;
+use crate::platform::windows::{ForegroundWatcher, TrayRuntimeControl, WindowsSingleInstance};
 use std::panic;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
-
-const MAX_WATCHER_EVENTS: usize = 100;
-const MAX_VSCODE_EVENTS: usize = 50;
-
-#[derive(Default)]
-pub struct UiFeed {
-    watcher_events: VecDeque<WatcherEvent>,
-    vscode_events: VecDeque<String>,
-}
 
 pub struct SharedState {
     pub watcher_control: Arc<TrayRuntimeControl>,
@@ -37,7 +23,6 @@ pub struct SharedState {
     pub debug_mode: Arc<AtomicBool>,
     pub app_config: Arc<RwLock<config::AppConfig>>,
     pub quit_requested: AtomicBool,
-    feed: Mutex<UiFeed>,
     notices: Mutex<Vec<String>>,
     ui_context: Mutex<Option<eframe::egui::Context>>,
 }
@@ -67,54 +52,6 @@ impl SharedState {
             .lock()
             .map(|notices| notices.clone())
             .unwrap_or_default()
-    }
-
-    pub fn watcher_events(&self) -> Vec<WatcherEvent> {
-        self.feed
-            .lock()
-            .map(|feed| feed.watcher_events.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    pub fn vscode_events(&self) -> Vec<String> {
-        self.feed
-            .lock()
-            .map(|feed| feed.vscode_events.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    pub fn clear_watcher_events(&self) {
-        if let Ok(mut feed) = self.feed.lock() {
-            feed.watcher_events.clear();
-        }
-    }
-}
-
-struct UiEventSink {
-    shared: Arc<SharedState>,
-}
-
-impl WatcherEventSink for UiEventSink {
-    fn watcher_event(&self, event: WatcherEvent) {
-        if let Ok(mut feed) = self.shared.feed.lock() {
-            feed.watcher_events.push_front(event);
-            while feed.watcher_events.len() > MAX_WATCHER_EVENTS {
-                feed.watcher_events.pop_back();
-            }
-        }
-        self.shared.request_repaint();
-    }
-
-    fn vscode_events(&self, events: Vec<String>) {
-        if let Ok(mut feed) = self.shared.feed.lock() {
-            for event in events.into_iter().rev() {
-                feed.vscode_events.push_front(event);
-            }
-            while feed.vscode_events.len() > MAX_VSCODE_EVENTS {
-                feed.vscode_events.pop_back();
-            }
-        }
-        self.shared.request_repaint();
     }
 }
 
@@ -154,13 +91,8 @@ pub fn run() {
         debug_mode: debug_mode.clone(),
         app_config: app_config.clone(),
         quit_requested: AtomicBool::new(false),
-        feed: Mutex::new(UiFeed::default()),
         notices: Mutex::new(startup_check.errors),
         ui_context: Mutex::new(None),
-    });
-
-    let event_sink: Arc<dyn WatcherEventSink> = Arc::new(UiEventSink {
-        shared: shared.clone(),
     });
 
     let _ = event_logger.cleanup_old_logs(7);
@@ -176,14 +108,12 @@ pub fn run() {
             let app_config = app_config.clone();
             let event_logger = watcher_logger.clone();
             let watcher_control = watcher_control.clone();
-            let event_sink = event_sink.clone();
 
             let result = panic::catch_unwind(panic::AssertUnwindSafe(move || {
                 let watcher = ForegroundWatcher::new(
                     poll_interval_ms,
                     debug_mode,
                     app_config,
-                    Some(event_sink),
                     Some(event_logger),
                 );
                 watcher.run_until_controlled(&watcher_control)
