@@ -143,7 +143,7 @@ Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as
 │   │   ├── context.rs            # Line/cursor context helpers
 │   │   ├── ime.rs                # InputMode enum (Chinese/English)
 │   │   ├── diagnostics.rs        # Startup IME/UIA checks
-│   │   ├── logger.rs             # JSONL event log + per-poll trace (debug) + error log + retention
+│   │   ├── logger.rs             # JSONL event log + per-poll trace + error log + retention
 │   │   └── platform/
 │   │       ├── mod.rs
 │   │       └── windows.rs        # Win32 watcher, IME control, UIA/Win32 extraction
@@ -271,7 +271,7 @@ Or from the repository root: `pnpm test`.
 3. **Integration layer** (`lib.rs`): startup, single-instance mutex, config load, watcher thread with panic guard, `SharedState`.
 4. **UI layer** (`ui.rs`): eframe app, tray menu, egui panel, close-to-tray behavior.
 
-The engine writes its own log records through `EventLogger` and never imports egui or tray types. The UI does not display watcher events; the daily JSONL file is the diagnostic source of truth, and the terminal prints a developer-facing mirror (per-poll trace lines in debug mode).
+The engine writes its own log records through `EventLogger` and never imports egui or tray types. The UI does not display watcher events; the daily JSONL file is the diagnostic source of truth (events plus per-poll traces, always on), and the terminal prints a compact mirror of switch events.
 
 ### Text Snapshot Sources (Priority Order)
 
@@ -304,7 +304,7 @@ ForegroundWatcher::run_until_controlled
                                 └── emit_watcher_event
                                       └── EventLogger::append_event   (kind="event")
                                             └── daily JSONL file
-                                └── debug trace (state changes / non-Ignore)
+                                └── trace (state changes / non-Ignore)
                                       └── EventLogger::append_trace   (kind="trace")
 ```
 
@@ -384,17 +384,16 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
 - **Tray menu**: `Open`, `Pause / Resume`, `Quit`.
 - **Close button**: hides the window while the tray exists; exits if tray creation failed.
 - **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
-- **Panel tabs**: Overview and Acceptance. Overview holds watcher status, configuration (poll interval, auto start, whitelist, app list, save/reset), and the log card: a timed "Capture diagnostic log (60s)" button that writes per-poll traces for the reproduction window, plus today's path, open folder, and copy path. `--show` opens on Acceptance; opening from the tray starts on Overview. The "Debug details" checkbox is the developer switch (always-on trace + verbose console); users only need the capture button. There is no separate live log view: the log file is the diagnostic artifact and the terminal is the developer view.
+- **Panel tabs**: Overview and Acceptance. Overview holds watcher status, configuration (poll interval, auto start, whitelist, app list, save/reset), and the log card (today's path, open folder, copy path). `--show` opens on Acceptance; opening from the tray starts on Overview. There is no debug switch and no live log view: the log file always records events plus per-poll traces, and the terminal is the developer view.
 - **Acceptance page**: three editable mixed Chinese/English samples. Moving or clicking the cursor updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
 - **Overview refresh**: current IME mode is sampled once per second only while the window is visible.
-- **Configuration**: saved to JSON immediately on Save/Reset. Debug toggling also persists. Poll interval changes take effect after restart.
+- **Configuration**: saved to JSON immediately on Save/Reset. Poll interval changes take effect after restart.
 - **Language**: Chinese is the default. The header switch updates the panel and tray menu immediately and persists in config.
 
 **Config format** (`%LOCALAPPDATA%\smart-shift\config.json`):
 ```json
 {
   "poll_interval_ms": 250,
-  "debug_mode": false,
   "auto_start": true,
   "blacklist": [],
   "whitelist_mode": false,

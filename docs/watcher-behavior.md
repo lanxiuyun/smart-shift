@@ -239,21 +239,20 @@ decision.mode.is_none()
 
 - `YYYY-MM-DD.log`：JSONL，每天一个文件，启动时清理 7 天前的日志。
   - `kind: "event"`：每次 watcher **Emit** 一条，字段见
-    `logger.rs::watcher_event_value`。详情字段（窗口/光标/选区/文档长度等）**始终写入**，
-    不再随 debug 变成 null。
-  - `kind: "trace"`：逐轮快照，**仅「调试详情」打开或正在抓取诊断日志时**写入。只在快照
-    状态发生变化或 transition 不是纯 `Ignore` 时记录，包含 `prev` / `cur` 快照、`transition`、
-    `composing`、`recent_pinyin_edit` 等，被忽略的轮次也能看到原因。
-  - `kind: "extension"`：VS Code 扩展的调试行（原先只显示在 UI）。
+    `logger.rs::watcher_event_value`。详情字段（窗口/光标/选区/文档长度等）始终写入。
+  - `kind: "trace"`：逐轮快照，**始终开启**。只在快照状态发生变化或 transition 不是纯
+    `Ignore` 时记录，包含 `prev` / `cur` 快照、`transition`、`composing`、
+    `recent_pinyin_edit` 等，被忽略的轮次也能看到原因。
+  - `kind: "extension"`：VS Code 扩展的调试行。
 - `error.log`：UI 启动失败等不可恢复错误。
-- 终端：只打印实际切换/保持的 Emit 块；逐轮 trace 只写日志文件，不刷终端。
-- 概览页的日志卡片：**「抓取诊断日志（60 秒）」**、当天文件路径、「打开日志目录」「复制日志路径」。
-- 用户反馈问题的流程：点「抓取诊断日志」→ 在倒计时内复现一次 → 把当天日志发出来。
-  抓取期间自动写入 `kind:"trace"`，不需要用户理解或勾选「调试详情」；到点自动停止。
-- 「调试详情」是给开发者长期排查用的复选框：常开时总是写 trace，并在终端打印 Emit 详情。
+- 终端：只打印实际切换/保持的 Emit 块（窗口、行、IME、Switch），不打印逐轮 trace。
+- 概览页的日志卡片：当天文件路径、「打开日志目录」「复制日志路径」。
 
-排查“光标移动了但没有触发事件”：点「抓取诊断日志」或打开「调试详情」→ 复现 → 在当天日志里找
-`kind: "trace"` 对应时间段的 `prev` / `cur` / `transition`。
+没有调试开关、也没有抓取按钮：日志默认就记录全部有意义的信息。用户遇到问题时
+直接复现一次，然后把当天日志文件发出来即可。
+
+排查“光标移动了但没有触发事件”：复现 → 在当天日志里找 `kind: "trace"` 对应时间段的
+`prev` / `cur` / `transition`。
 
 caret 矩形不参与“状态变化”判定（会随光标闪烁抖动），但仍会写进 trace 的 `cur` 快照，
 需要时可直接查看。

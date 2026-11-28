@@ -12,23 +12,14 @@ mod ui;
 use crate::logger::EventLogger;
 use crate::platform::windows::{ForegroundWatcher, TrayRuntimeControl, WindowsSingleInstance};
 use std::panic;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
+use std::time::Duration;
 
 pub struct SharedState {
     pub watcher_control: Arc<TrayRuntimeControl>,
     pub event_logger: Arc<EventLogger>,
-    pub debug_mode: Arc<AtomicBool>,
-    pub capture_until: Arc<AtomicU64>,
     pub app_config: Arc<RwLock<config::AppConfig>>,
     pub quit_requested: AtomicBool,
     notices: Mutex<Vec<String>>,
@@ -46,29 +37,6 @@ impl SharedState {
         let context = self.ui_context.lock().ok().and_then(|guard| guard.clone());
         if let Some(context) = context {
             context.request_repaint();
-        }
-    }
-
-    /// Start a timed diagnostic capture: while active the watcher writes the
-    /// per-poll trace even when debug details are off. Used by the "capture
-    /// diagnostic log" button so a user can reproduce a bug once and send the
-    /// resulting file without understanding any debug switch.
-    pub fn start_capture(&self, duration: Duration) {
-        let deadline = now_millis().saturating_add(duration.as_millis() as u64);
-        self.capture_until.store(deadline, Ordering::Relaxed);
-    }
-
-    pub fn stop_capture(&self) {
-        self.capture_until.store(0, Ordering::Relaxed);
-    }
-
-    pub fn capture_remaining(&self) -> Option<Duration> {
-        let deadline = self.capture_until.load(Ordering::Relaxed);
-        let now = now_millis();
-        if deadline > now {
-            Some(Duration::from_millis(deadline - now))
-        } else {
-            None
         }
     }
 
@@ -112,16 +80,12 @@ pub fn run() {
         watcher_control.set_paused(true);
     }
 
-    let debug_mode = Arc::new(AtomicBool::new(config.debug_mode));
-    let capture_until = Arc::new(AtomicU64::new(0));
     let app_config = Arc::new(RwLock::new(config.clone()));
     let poll_interval_ms = config.poll_interval_ms;
 
     let shared = Arc::new(SharedState {
         watcher_control: watcher_control.clone(),
         event_logger: event_logger.clone(),
-        debug_mode: debug_mode.clone(),
-        capture_until: capture_until.clone(),
         app_config: app_config.clone(),
         quit_requested: AtomicBool::new(false),
         notices: Mutex::new(startup_check.errors),
@@ -137,8 +101,6 @@ pub fn run() {
         const PANIC_THRESHOLD: u32 = 5;
 
         loop {
-            let debug_mode = debug_mode.clone();
-            let capture_until = capture_until.clone();
             let app_config = app_config.clone();
             let event_logger = watcher_logger.clone();
             let watcher_control = watcher_control.clone();
@@ -146,10 +108,8 @@ pub fn run() {
             let result = panic::catch_unwind(panic::AssertUnwindSafe(move || {
                 let watcher = ForegroundWatcher::new(
                     poll_interval_ms,
-                    debug_mode,
                     app_config,
                     Some(event_logger),
-                    capture_until,
                 );
                 watcher.run_until_controlled(&watcher_control)
             }));

@@ -9,7 +9,6 @@ const LEGACY_CONFIG_KEY: &str = "app_config";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub poll_interval_ms: u64,
-    pub debug_mode: bool,
     pub auto_start: bool,
     pub blacklist: Vec<String>,
     pub whitelist_mode: bool,
@@ -21,7 +20,6 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             poll_interval_ms: 50,
-            debug_mode: false,
             auto_start: true,
             blacklist: Vec::new(),
             whitelist_mode: false,
@@ -106,7 +104,6 @@ mod tests {
         let config: AppConfig = serde_json::from_str(
             r#"{
                 "poll_interval_ms": 250,
-                "debug_mode": false,
                 "auto_start": true,
                 "blacklist": [],
                 "whitelist_mode": false

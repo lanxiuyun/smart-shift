@@ -3,8 +3,7 @@ use crate::config::AppConfig;
 use crate::context::LineContext;
 use crate::ime::InputMode;
 use crate::logger::EventLogger;
-use crate::now_millis;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -161,8 +160,6 @@ pub struct WatcherEvent {
 
 pub struct ForegroundWatcher {
     interval: Duration,
-    debug: Arc<AtomicBool>,
-    capture_until: Arc<AtomicU64>,
     app_config: Arc<RwLock<AppConfig>>,
     event_logger: Option<Arc<EventLogger>>,
 }
@@ -184,15 +181,11 @@ enum WatcherSwitchOutcome {
 impl ForegroundWatcher {
     pub fn new(
         interval_ms: u64,
-        debug: Arc<AtomicBool>,
         app_config: Arc<RwLock<AppConfig>>,
         event_logger: Option<Arc<EventLogger>>,
-        capture_until: Arc<AtomicU64>,
     ) -> Self {
         Self {
             interval: Duration::from_millis(interval_ms.max(50)),
-            debug,
-            capture_until,
             app_config,
             event_logger,
         }
@@ -210,11 +203,10 @@ impl ForegroundWatcher {
 
     pub fn run_until_controlled(&self, control: &TrayRuntimeControl) -> Result<(), String> {
         println!(
-            "{}smart-shift watcher started{}  polling={}ms  debug={}",
+            "{}smart-shift watcher started{}  polling={}ms",
             STYLE_BOLD,
             STYLE_RESET,
             self.interval.as_millis(),
-            self.debug.load(Ordering::Relaxed)
         );
 
         let mut last_snapshot: Option<ForegroundSnapshot> = None;
@@ -248,14 +240,9 @@ impl ForegroundWatcher {
                         continue;
                     }
 
-                    // Extension debug lines go to the log file (and terminal in debug).
+                    // Extension debug lines are stored as their own log records.
                     let extension_events = take_vscode_recent_events();
                     if !extension_events.is_empty() {
-                        if self.debug.load(Ordering::Relaxed) {
-                            for event in &extension_events {
-                                println!("{}[vscode]{} {}", COLOR_DIM, STYLE_RESET, event);
-                            }
-                        }
                         if let Some(logger) = self.event_logger.as_deref() {
                             for event in extension_events {
                                 let _ = logger.append_extension_event(&event);
@@ -318,22 +305,18 @@ impl ForegroundWatcher {
                     let composing = is_ime_composing(snapshot.focus_hwnd as HWND)
                         || snapshot.text_snapshot.source == "vscode_extension_composing"
                         || is_ime_composition_ui_visible();
-                    let debug = self.debug.load(Ordering::Relaxed);
-                    let trace_enabled = debug || capture_active(&self.capture_until);
                     if composing {
-                        if trace_enabled {
-                            if let (Some(logger), Some(previous)) =
-                                (self.event_logger.as_deref(), last_snapshot.as_ref())
-                            {
-                                if trace_state_changed(previous, &snapshot) {
-                                    append_poll_trace(
-                                        logger,
-                                        Some(previous),
-                                        &snapshot,
-                                        None,
-                                        recent_pinyin_edit,
-                                    );
-                                }
+                        if let (Some(logger), Some(previous)) =
+                            (self.event_logger.as_deref(), last_snapshot.as_ref())
+                        {
+                            if trace_state_changed(previous, &snapshot) {
+                                append_poll_trace(
+                                    logger,
+                                    Some(previous),
+                                    &snapshot,
+                                    None,
+                                    recent_pinyin_edit,
+                                );
                             }
                         }
                         last_snapshot = Some(snapshot);
@@ -347,11 +330,10 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                         recent_pinyin_edit,
                     );
-                    let trace_poll = trace_enabled
-                        && (transition != SnapshotTransition::Ignore
-                            || last_snapshot
-                                .as_ref()
-                                .map_or(true, |previous| trace_state_changed(previous, &snapshot)));
+                    let trace_poll = transition != SnapshotTransition::Ignore
+                        || last_snapshot
+                            .as_ref()
+                            .map_or(true, |previous| trace_state_changed(previous, &snapshot));
                     if trace_poll {
                         if let Some(logger) = self.event_logger.as_deref() {
                             append_poll_trace(
@@ -364,11 +346,7 @@ impl ForegroundWatcher {
                         }
                     }
                     if transition == SnapshotTransition::Emit {
-                        print_snapshot(
-                            &snapshot,
-                            debug,
-                            self.event_logger.as_deref(),
-                        );
+                        print_snapshot(&snapshot, self.event_logger.as_deref());
                     }
                     suppressed_text_edit = transition == SnapshotTransition::SuppressedTextEdit;
                     last_snapshot = Some(snapshot);
@@ -393,11 +371,10 @@ impl ForegroundWatcher {
         F: Fn() -> bool,
     {
         println!(
-            "{}smart-shift watcher started{}  polling={}ms  debug={}",
+            "{}smart-shift watcher started{}  polling={}ms",
             STYLE_BOLD,
             STYLE_RESET,
             self.interval.as_millis(),
-            self.debug.load(Ordering::Relaxed)
         );
 
         let mut last_snapshot: Option<ForegroundSnapshot> = None;
@@ -415,14 +392,9 @@ impl ForegroundWatcher {
                         continue;
                     }
 
-                    // Extension debug lines go to the log file (and terminal in debug).
+                    // Extension debug lines are stored as their own log records.
                     let extension_events = take_vscode_recent_events();
                     if !extension_events.is_empty() {
-                        if self.debug.load(Ordering::Relaxed) {
-                            for event in &extension_events {
-                                println!("{}[vscode]{} {}", COLOR_DIM, STYLE_RESET, event);
-                            }
-                        }
                         if let Some(logger) = self.event_logger.as_deref() {
                             for event in extension_events {
                                 let _ = logger.append_extension_event(&event);
@@ -446,11 +418,7 @@ impl ForegroundWatcher {
                         suppressed_text_edit,
                     );
                     if transition == SnapshotTransition::Emit {
-                        print_snapshot(
-                            &snapshot,
-                            self.debug.load(Ordering::Relaxed),
-                            self.event_logger.as_deref(),
-                        );
+                        print_snapshot(&snapshot, self.event_logger.as_deref());
                     }
                     suppressed_text_edit = transition == SnapshotTransition::SuppressedTextEdit;
                     last_snapshot = Some(snapshot);
@@ -1096,14 +1064,6 @@ struct TextReadAttempt {
 enum TextReadResult {
     Unsupported(&'static str),
     Failed(&'static str),
-}
-
-impl TextReadResult {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Unsupported(reason) | Self::Failed(reason) => reason,
-        }
-    }
 }
 
 fn capture_foreground_snapshot() -> Result<ForegroundSnapshot, String> {
@@ -2117,46 +2077,21 @@ fn uia_line_index(
     }
 }
 
-fn print_snapshot(
-    snapshot: &ForegroundSnapshot,
-    debug: bool,
-    event_logger: Option<&EventLogger>,
-) {
+fn print_snapshot(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogger>) {
     println!();
     println!("{}smart-shift event{}", STYLE_BOLD, STYLE_RESET);
-
-    if debug {
-        println!(
-            "{}Window{}   0x{:X}  thread={}  process={}  title=\"{}\"",
-            COLOR_DIM,
-            STYLE_RESET,
-            snapshot.foreground_hwnd,
-            snapshot.thread_id,
-            if snapshot.process_name.is_empty() {
-                "unknown"
-            } else {
-                &snapshot.process_name
-            },
-            snapshot.foreground_title
-        );
-        println!(
-            "{}Focus{}    0x{:X}  class={}",
-            COLOR_DIM, STYLE_RESET, snapshot.focus_hwnd, snapshot.focus_class
-        );
-        if let Some(error) = &snapshot.ime_error {
-            println!("{}IME read error{} {error}", COLOR_DIM, STYLE_RESET);
-        }
-        println!(
-            "{}Caret{}    hwnd=0x{:X}  rect=({}, {}, {}, {})",
-            COLOR_DIM,
-            STYLE_RESET,
-            snapshot.caret_hwnd,
-            snapshot.caret_left,
-            snapshot.caret_top,
-            snapshot.caret_right,
-            snapshot.caret_bottom
-        );
-    }
+    println!(
+        "{}Window{}   {}  {}  \"{}\"",
+        COLOR_DIM,
+        STYLE_RESET,
+        if snapshot.process_name.is_empty() {
+            "unknown"
+        } else {
+            &snapshot.process_name
+        },
+        snapshot.focus_class,
+        snapshot.foreground_title
+    );
 
     if snapshot.text_snapshot.source != "unsupported" {
         let edit = &snapshot.text_snapshot;
@@ -2165,44 +2100,13 @@ fn print_snapshot(
             COLOR_CYAN, STYLE_RESET, edit.line_text
         );
 
-        if debug {
-            println!(
-                "{}Text{}     source={}  doc_len_utf16={}  selection=({}, {})",
-                COLOR_DIM,
-                STYLE_RESET,
-                edit.source,
-                edit.document_len_utf16,
-                edit.selection_start_utf16,
-                edit.selection_end_utf16,
-            );
-            println!(
-                "{}         line={}  cursor_utf16={}  cursor_chars={}{}",
-                COLOR_DIM,
-                edit.line_index,
-                edit.line_cursor_utf16,
-                edit.line_cursor_chars,
-                STYLE_RESET
-            );
-        }
-
-        print_snapshot_decision(snapshot, debug, event_logger);
+        print_snapshot_decision(snapshot, event_logger);
     } else {
         println!("{}Line{}     unsupported", COLOR_YELLOW, STYLE_RESET);
         println!(
             "{}Switch{}   skipped  reason=text_unsupported",
             COLOR_YELLOW, STYLE_RESET
         );
-        if debug {
-            for attempt in &snapshot.text_snapshot.attempts {
-                println!(
-                    "{}         attempt source={} result={}{}",
-                    COLOR_DIM,
-                    attempt.source,
-                    attempt.result.as_str(),
-                    STYLE_RESET
-                );
-            }
-        }
 
         emit_watcher_event(
             event_logger,
@@ -2231,11 +2135,7 @@ fn print_snapshot(
     }
 }
 
-fn print_snapshot_decision(
-    snapshot: &ForegroundSnapshot,
-    debug: bool,
-    event_logger: Option<&EventLogger>,
-) {
+fn print_snapshot_decision(snapshot: &ForegroundSnapshot, event_logger: Option<&EventLogger>) {
     let edit = &snapshot.text_snapshot;
     let current_mode = snapshot.ime_mode;
     match classify_snapshot(edit) {
@@ -2248,12 +2148,6 @@ fn print_snapshot_decision(
                     format_mode(current_mode),
                     format_mode(current_mode)
                 );
-                if debug {
-                    println!(
-                        "{}Decision{} skipped  reason=preserve_current_mode  classifier_reason={}",
-                        COLOR_DIM, STYLE_RESET, decision.reason
-                    );
-                }
                 println!(
                     "{}Switch{}   skipped  reason={}",
                     COLOR_YELLOW, STYLE_RESET, decision.reason
@@ -2297,12 +2191,6 @@ fn print_snapshot_decision(
                 format_mode(current_mode),
                 format_mode(Some(target_mode))
             );
-            if debug {
-                println!(
-                    "{}Decision{} reason={}",
-                    COLOR_DIM, STYLE_RESET, decision.reason
-                );
-            }
             let switch_result = print_watcher_switch(target_mode);
             let (switched, error) = match switch_result {
                 Ok(WatcherSwitchOutcome::Applied) => (true, None),
@@ -2343,12 +2231,6 @@ fn print_snapshot_decision(
                 STYLE_RESET,
                 format_mode(current_mode)
             );
-            if debug {
-                println!(
-                    "{}Decision{} unavailable  cursor={cursor}  text_len={text_len}",
-                    COLOR_DIM, STYLE_RESET
-                );
-            }
             println!(
                 "{}Switch{}   skipped  reason=classification_unavailable",
                 COLOR_YELLOW, STYLE_RESET
@@ -2398,12 +2280,6 @@ fn is_placeholder_only_uia_line(snapshot: &TextSnapshot) -> bool {
             .line_text
             .chars()
             .all(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
-}
-
-/// True while a user-triggered diagnostic capture is running.
-fn capture_active(deadline: &AtomicU64) -> bool {
-    let value = deadline.load(Ordering::Relaxed);
-    value != 0 && now_millis() < value
 }
 
 /// Fields that make a poll worth tracing: anything that can influence the

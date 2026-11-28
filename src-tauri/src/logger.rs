@@ -44,11 +44,11 @@ impl EventLogger {
         self.append_payload(&payload)
     }
 
-    /// Append a per-poll watcher trace record (debug mode only). Trace records
-    /// carry the previous/current snapshots and the transition decision, so a
-    /// poll that was ignored is still explainable afterwards. They are written
-    /// only when something changed or the transition was not a plain Ignore,
-    /// which keeps the daily file readable.
+    /// Append a per-poll watcher trace record. Trace records carry the
+    /// previous/current snapshots and the transition decision, so a poll that was
+    /// ignored is still explainable afterwards. They are written only when
+    /// something changed or the transition was not a plain Ignore, which keeps
+    /// the daily file readable.
     pub fn append_trace(&self, trace: &Value) -> Result<PathBuf, String> {
         let payload = serde_json::json!({
             "timestamp": self.timestamp()?,
