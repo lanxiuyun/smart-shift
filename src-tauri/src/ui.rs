@@ -1,7 +1,7 @@
 use crate::acceptance::AcceptancePage;
 use crate::config::{self, AppConfig};
 use crate::i18n::{fill, Language};
-use crate::platform::windows::WindowsImeController;
+use crate::platform::windows::{set_launch_on_startup, WindowsImeController};
 use crate::SharedState;
 use eframe::egui;
 use eframe::egui::{Color32, RichText};
@@ -101,11 +101,7 @@ impl SmartShiftApp {
             show_on_start,
             tray: None,
             tray_menu: None,
-            active_tab: if show_on_start {
-                Tab::Acceptance
-            } else {
-                Tab::Runtime
-            },
+            active_tab: Tab::Runtime,
             acceptance: AcceptancePage::new(),
         };
 
@@ -148,7 +144,10 @@ impl SmartShiftApp {
                 if let Ok(mut shared_config) = self.shared.app_config.write() {
                     *shared_config = self.config_edit.clone();
                 }
-                self.error = None;
+                self.error = match set_launch_on_startup(self.config_edit.launch_on_startup) {
+                    Ok(()) => None,
+                    Err(error) => Some(error),
+                };
             }
             Err(error) => self.error = Some(error),
         }
@@ -283,6 +282,10 @@ impl SmartShiftApp {
                 );
             });
             ui.checkbox(&mut self.config_edit.auto_start, texts.auto_start_watcher);
+            ui.checkbox(
+                &mut self.config_edit.launch_on_startup,
+                texts.launch_on_startup,
+            );
             ui.checkbox(&mut self.config_edit.whitelist_mode, texts.whitelist_mode);
 
             ui.add_space(4.0);

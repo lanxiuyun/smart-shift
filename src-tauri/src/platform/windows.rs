@@ -13,10 +13,15 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND as WinHwnd};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HWND as WinHwnd};
 
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 use windows::Win32::UI::Accessibility::{
@@ -504,6 +509,77 @@ pub fn show_error_dialog(title: &str, message: &str) {
             PCWSTR(title.as_ptr()),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "smart-shift";
+
+/// Registry Run value: a quoted executable path with no arguments, so boot
+/// launches keep the panel hidden in the tray instead of opening the window.
+fn format_autostart_value(exe_path: &str) -> String {
+    format!("\"{exe_path}\"")
+}
+
+/// Registers or removes the per-user HKCU Run entry that launches smart-shift
+/// at Windows startup. Writes the current executable path every time it is
+/// enabled, so a moved or updated binary refreshes the entry on the next save.
+pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
+    let subkey = wide_null(AUTOSTART_RUN_SUBKEY);
+    let name = wide_null(AUTOSTART_VALUE_NAME);
+    unsafe {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("failed to locate the current executable: {e}"))?;
+            let mut data = Vec::new();
+            for unit in wide_null(&format_autostart_value(&exe.display().to_string())) {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+            let mut hkey = HKEY::default();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if status.is_err() {
+                return Err(format!("failed to open the registry Run key: {status:?}"));
+            }
+            let status = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(&data));
+            let _ = RegCloseKey(hkey);
+            if status.is_err() {
+                return Err(format!(
+                    "failed to write the registry Run value: {status:?}"
+                ));
+            }
+            Ok(())
+        } else {
+            let mut hkey = HKEY::default();
+            let status = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if status.is_err() {
+                // The Run key or its path is gone; the entry is already absent.
+                return Ok(());
+            }
+            let status = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            let _ = RegCloseKey(hkey);
+            if status.is_err() && status != ERROR_FILE_NOT_FOUND {
+                return Err(format!(
+                    "failed to remove the registry Run value: {status:?}"
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -3003,6 +3079,7 @@ const GCS_COMPSTR: Dword = 0x0008;
 mod tests {
     use super::{
         app_adapter_for_context, edit_line_text_from_buffer, extract_line_from_document,
+        format_autostart_value,
         ime_conversion_status_for_mode, ime_open_status_for_mode, input_mode_from_conversion_status,
         input_mode_from_open_status, is_self_process, logical_line_at_char_offset,
         looks_like_ime_composition, maybe_switch_watcher_mode, normalize_uia_text_for_adapter,
@@ -3179,6 +3256,14 @@ mod tests {
         assert_eq!(snapshot.source, "unsupported");
         assert_eq!(snapshot.attempts.len(), 1);
         assert_eq!(snapshot.attempts[0].source, "self_process");
+    }
+
+    #[test]
+    fn autostart_value_is_quoted_path_without_arguments() {
+        assert_eq!(
+            format_autostart_value(r"C:\Apps\smart-shift.exe"),
+            r#""C:\Apps\smart-shift.exe""#
+        );
     }
 
     #[test]

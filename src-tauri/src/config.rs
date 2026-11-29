@@ -10,6 +10,8 @@ const LEGACY_CONFIG_KEY: &str = "app_config";
 pub struct AppConfig {
     pub poll_interval_ms: u64,
     pub auto_start: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
     pub blacklist: Vec<String>,
     pub whitelist_mode: bool,
     #[serde(default)]
@@ -21,6 +23,7 @@ impl Default for AppConfig {
         Self {
             poll_interval_ms: 50,
             auto_start: true,
+            launch_on_startup: false,
             blacklist: Vec::new(),
             whitelist_mode: false,
             language: Language::Zh,
