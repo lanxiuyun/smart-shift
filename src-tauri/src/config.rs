@@ -6,6 +6,14 @@ use std::path::PathBuf;
 const CONFIG_FILE: &str = "config.json";
 const LEGACY_CONFIG_KEY: &str = "app_config";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub poll_interval_ms: u64,
@@ -16,6 +24,8 @@ pub struct AppConfig {
     pub whitelist_mode: bool,
     #[serde(default)]
     pub language: Language,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl Default for AppConfig {
@@ -27,6 +37,7 @@ impl Default for AppConfig {
             blacklist: Vec::new(),
             whitelist_mode: false,
             language: Language::Zh,
+            theme: Theme::Dark,
         }
     }
 }
@@ -103,7 +114,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_without_language_defaults_to_chinese() {
+    fn config_without_language_and_theme_defaults_to_chinese_dark() {
         let config: AppConfig = serde_json::from_str(
             r#"{
                 "poll_interval_ms": 250,
@@ -115,6 +126,7 @@ mod tests {
         .expect("config without language should deserialize");
 
         assert_eq!(config.language, Language::Zh);
+        assert_eq!(config.theme, Theme::Dark);
     }
 
     #[test]

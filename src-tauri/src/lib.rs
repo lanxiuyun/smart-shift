@@ -23,23 +23,9 @@ pub struct SharedState {
     pub app_config: Arc<RwLock<config::AppConfig>>,
     pub quit_requested: AtomicBool,
     notices: Mutex<Vec<String>>,
-    ui_context: Mutex<Option<eframe::egui::Context>>,
 }
 
 impl SharedState {
-    pub fn set_ui_context(&self, context: eframe::egui::Context) {
-        if let Ok(mut guard) = self.ui_context.lock() {
-            *guard = Some(context);
-        }
-    }
-
-    pub fn request_repaint(&self) {
-        let context = self.ui_context.lock().ok().and_then(|guard| guard.clone());
-        if let Some(context) = context {
-            context.request_repaint();
-        }
-    }
-
     pub fn push_notice(&self, message: impl Into<String>) {
         if let Ok(mut notices) = self.notices.lock() {
             notices.push(message.into());
@@ -89,7 +75,6 @@ pub fn run() {
         app_config: app_config.clone(),
         quit_requested: AtomicBool::new(false),
         notices: Mutex::new(startup_check.errors),
-        ui_context: Mutex::new(None),
     });
 
     let _ = event_logger.cleanup_old_logs(7);
@@ -133,7 +118,6 @@ pub fn run() {
                         watcher_shared.push_notice(
                             "Watcher stopped after repeated panics. Check the log files.",
                         );
-                        watcher_shared.request_repaint();
                         break;
                     }
                     thread::sleep(Duration::from_secs(2));

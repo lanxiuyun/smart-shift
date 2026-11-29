@@ -80,7 +80,7 @@ User preference (2026-09-21): 改代码必须用内置补丁工具，禁止用 P
 
 ## Project Overview
 
-`smart-shift` is a **Windows-first input method editor (IME) auto-switching tool** built as a native Rust desktop application with **eframe/egui**. It watches the active text input location, classifies the current cursor context as Chinese or English, and automatically switches the IME mode when the cursor moves to a context that needs a different mode.
+`smart-shift` is a **Windows-first input method editor (IME) auto-switching tool** built as a native Rust desktop application with **GPUI (gpui-kit)**. It watches the active text input location, classifies the current cursor context as Chinese or English, and automatically switches the IME mode when the cursor moves to a context that needs a different mode.
 
 The former Tauri + Vue shell has been removed. All UI, tray handling, configuration, and core logic now live in `src-tauri/` as one Rust application. The directory name is kept only for path compatibility; it is no longer a Tauri project.
 
@@ -89,7 +89,7 @@ The former Tauri + Vue shell has been removed. All UI, tray handling, configurat
 - Cursor moves to an English paragraph → auto-switch to English IME
 - **Never triggers while typing**; only on cursor movement, focus change, or mouse click
 - **Never triggers during IME composition** (pinyin input, etc.)
-- Starts hidden in the system tray; the egui window is a status/log/configuration panel
+- Starts hidden in the system tray; the GPUI window is a status/log/configuration panel
 
 **Target users**: Programmers, writers, and anyone who frequently switches between Chinese and English/code input.
 
@@ -102,8 +102,8 @@ The former Tauri + Vue shell has been removed. All UI, tray handling, configurat
 | Decision | Conclusion |
 |----------|------------|
 | `command/` fate | **Abandoned**. All functionality is in the desktop app; no separate CLI maintained |
-| Desktop UI | **Native egui via eframe 0.37**. No webview, Vue, Vite, or Tauri |
-| Tray | **`tray-icon` 0.27 + muda menu**. Runs on the eframe/winit main thread |
+| Desktop UI | **Native GPUI via `gpui-kit` 0.11 (gpui-component 0.11 + gpui-pre 0.3.14)**. No webview, Vue, Vite, or Tauri |
+| Tray | **`tray-icon` 0.27 + muda menu**. Created on the GPUI main thread (gpui pumps the Win32 message loop there) |
 | Frontend role | **Hybrid resident mode**. Starts hidden; window serves as status/log/configuration panel |
 | Release scope | **Public release**. Needs compatibility, onboarding, installer, docs |
 | Weak-signal strategy | **Adjacent-first with left bias**. Neutral separators only determine whether a token is touching; the right side takes over only when adjacent, otherwise the left language wins, and no left signal keeps the current mode |
@@ -116,7 +116,7 @@ Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as
 
 ## Technology Stack
 
-- **UI**: eframe 0.37 / egui 0.37 (wgpu renderer, system font fallback for CJK)
+- **UI**: gpui-kit 0.11 (GPUI on Direct3D 11 + DirectWrite; CJK falls back via the system font collection)
 - **Tray**: tray-icon 0.27 (muda menus)
 - **Windows resources**: winresource (exe icon and file metadata)
 - **Core engine**: Rust 2021, Win32 FFI, Windows UI Automation
@@ -135,8 +135,8 @@ Do not reintroduce Tauri, Vue, or Vite. A root `package.json` is allowed only as
 │   ├── src/
 │   │   ├── main.rs               # Entry point (GUI subsystem on Windows release)
 │   │   ├── lib.rs                # Startup, SharedState, watcher thread
-│   │   ├── ui.rs                 # eframe App, egui panel, tray menu, viewport commands
-│   │   ├── acceptance.rs         # Algorithm acceptance page and sample editors
+│   │   ├── ui.rs                 # GPUI app (Render view), tray menu, window show/hide, theming
+│   │   ├── acceptance.rs         # Acceptance samples: pure probe-classification logic + tests
 │   │   ├── config.rs             # AppConfig + JSON persistence + legacy migration
 │   │   ├── i18n.rs               # Chinese/English UI strings
 │   │   ├── classifier.rs         # Chinese/English classification logic
@@ -230,15 +230,19 @@ The extension provides a **Webview Monitor Panel** (`Smart Shift Monitor`). If i
 - Edition 2021; standard naming (`PascalCase` types, `snake_case` functions/variables).
 - Platform code uses `unsafe` Win32 FFI, wrapped in safe abstractions where practical.
 - Use `Result<_, String>` for UI/platform boundary errors.
-- Keep the engine independent of egui where possible; `ui.rs` is the only UI-aware module.
-- Do not add dependencies without a concrete need. Keep `windows` at 0.62 while eframe/wgpu 0.37 is in use.
+- Keep the engine independent of GPUI where possible; `ui.rs` is the only UI-aware module.
+- Do not add dependencies without a concrete need. Keep `windows` at 0.62 (gpui-pre 0.3.14 uses the same version).
 
-### egui
+### GPUI (gpui-kit)
 
-- eframe 0.37 uses `App::logic(ctx, frame)` and `App::ui(ui, frame)`; there is no `App::update`.
-- `logic` runs while the window is hidden and must not paint. Use it for tray menu polling, viewport commands, and periodic state refresh.
-- `ui` receives the root `Ui`; wrap content in `egui::CentralPanel::default().show(ui, ...)`.
-- Request repaints explicitly while hidden (`request_repaint_after`) so tray events are processed.
+- `gpui-kit` is the umbrella crate: `gpui_kit::*` re-exports GPUI itself, components live under `gpui_kit::component::*`, and `gpui_kit::init(cx)` must run before opening windows.
+- The app root is a `Render` view (`Panel` in `ui.rs`). State changes end with `cx.notify()`.
+- `gpui_kit::open_window` wraps the root view in `base::Root` and returns `(AnyWindowHandle, Entity<V>)`; use `AnyWindowHandle::update` for window-level operations.
+- The window starts hidden (`WindowOptions::show = false`) unless `--show`. Re-show it with `ShowWindow(SW_SHOW)` + `SetForegroundWindow` through the raw HWND (`raw-window-handle`), because GPUI has no public runtime `hide()`.
+- Close interception: `window.on_window_should_close` returns `false` to veto; the panel hides to tray instead. Real exit only happens through the tray Quit.
+- Theme switching uses `Theme::change(ThemeMode::Dark/Light, None, cx)` from gpui-component; the chosen mode persists in `config.theme`.
+- Timers: `cx.spawn` + `cx.background_executor().timer(...)` loops (tray drain every 150 ms, runtime refresh every 1 s). They keep running while the window is hidden.
+- Acceptance samples are read-only; the probe cursor is placed by clicking per-character spans (char-level wrapping is a known tradeoff, no text editing in the UI).
 
 ---
 
@@ -269,9 +273,9 @@ Or from the repository root: `pnpm test`.
 1. **Rule layer** (`classifier.rs` + `context.rs`): pure logic, platform-agnostic.
 2. **Platform layer** (`platform/windows.rs`): Win32/UIA interaction, IME control, text extraction, watcher loop.
 3. **Integration layer** (`lib.rs`): startup, single-instance mutex, config load, watcher thread with panic guard, `SharedState`.
-4. **UI layer** (`ui.rs`): eframe app, tray menu, egui panel, close-to-tray behavior.
+4. **UI layer** (`ui.rs`): GPUI app, tray menu, panel window, close-to-tray behavior.
 
-The engine writes its own log records through `EventLogger` and never imports egui or tray types. The UI does not display watcher events; the daily JSONL file is the diagnostic source of truth (events plus per-poll traces, always on), and the terminal prints a compact mirror of switch events.
+The engine writes its own log records through `EventLogger` and never imports GPUI or tray types. The UI does not display watcher events; the daily JSONL file is the diagnostic source of truth (events plus per-poll traces, always on), and the terminal prints a compact mirror of switch events.
 
 ### Text Snapshot Sources (Priority Order)
 
@@ -394,11 +398,12 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
 - **Close button**: hides the window while the tray exists; exits if tray creation failed.
 - **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
 - **Panel tabs**: Overview and Acceptance. Overview holds watcher status, configuration (poll interval, auto start, launch on startup, whitelist, app list, save/reset), and the log card (today's path, open folder, copy path). Startup always opens on Overview, including `--show`. There is no debug switch and no live log view: the log file always records events plus per-poll traces, and the terminal is the developer view.
-- **Acceptance page**: three editable mixed Chinese/English samples. Moving or clicking the cursor updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
+- **Acceptance page**: three read-only mixed Chinese/English samples. Clicking any character places the probe cursor and updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
 - **Overview refresh**: current IME mode is sampled once per second only while the window is visible.
 - **Configuration**: saved to JSON immediately on Save/Reset. Poll interval changes take effect after restart.
 - **Launch on startup**: `launch_on_startup` registers/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\smart-shift` (quoted exe path, no arguments, so boot launches stay hidden in the tray) on Save/Reset via `set_launch_on_startup` in `platform/windows.rs`.
 - **Language**: Chinese is the default. The header switch updates the panel and tray menu immediately and persists in config.
+- **Theme**: dark by default. The header sun/moon button toggles dark/light immediately and persists in config.
 
 **Config format** (`%LOCALAPPDATA%\smart-shift\config.json`):
 ```json
@@ -408,7 +413,8 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
   "launch_on_startup": false,
   "blacklist": [],
   "whitelist_mode": false,
-  "language": "zh"
+  "language": "zh",
+  "theme": "dark"
 }
 ```
 
@@ -427,7 +433,7 @@ Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri 
 
 ## Important Notes for Agents
 
-- **Do not reintroduce Tauri or Vue.** The UI is native egui.
+- **Do not reintroduce Tauri or Vue.** The UI is native GPUI.
 - `src-tauri/` is a legacy folder name, not an indication that Tauri remains.
 - The root `package.json` is only a pnpm-to-cargo wrapper; do not add frontend dependencies to it.
 - When modifying watcher behavior, **add or update unit tests** in `src-tauri/src/platform/windows.rs`.
@@ -436,9 +442,9 @@ Legacy migration reads `%APPDATA%\com.lanxiuyun.smart-shift\config.json` (Tauri 
 - The classifier uses adjacent-first, left-bias resolution; neutral separators only affect adjacency. `NoSignal` and `NoNearbySignal` must preserve the current mode, never force Chinese.
 - Never slice a `&str` by a character count. Convert character offsets to UTF-16 with `utf16_len_of_char_prefix` (or use `char_indices`) before taking lengths; CJK text makes byte and character offsets diverge.
 - `WatcherEvent` is written on every watcher trigger (Emit); when adding fields, update the logger (`logger.rs`). Debug mode additionally writes per-poll `kind:"trace"` records with `prev`/`cur` snapshots (file only, no console output); the UI does not render watcher events.
-- Keep the `windows` crate at 0.62 while wgpu 0.37 is in use; a 0.61 pin breaks `gpu-allocator`/`wgpu-hal` type compatibility.
+- Keep the `windows` crate at 0.62; gpui-pre 0.3.14 uses the same version.
 - `build.rs` embeds `icons/icon.ico` and version metadata with winresource. Keep `icon.ico`, `32x32.png`, and `128x128.png` in sync when changing the app icon.
-- `tray-icon` must be created on the thread running the event loop; `SmartShiftApp::new` is the correct place.
-- eframe 0.37 starts hidden viewports without a full UI pass. Use `ViewportCommand::Visible(true)` (and `Focus`) from `logic` when showing the panel.
+- `tray-icon` must be created on the GPUI main thread; inside `ui::run` (the `Application::run` closure) is the correct place.
+- GPUI windows created with `show: false` appear on first `activate_window()`; after a runtime `ShowWindow(SW_HIDE)` they are re-shown by the raw-HWND helper in `ui.rs`.
 - The VS Code extension must be installed separately for Monaco editor support.
 - IME composition detection uses `ImmGetCompositionStringW` with `GCS_COMPSTR`.

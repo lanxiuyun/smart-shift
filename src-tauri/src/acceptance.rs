@@ -1,11 +1,9 @@
 use crate::classifier;
 use crate::context::LineContext;
-use crate::i18n::{Language, Texts};
-use eframe::egui;
-use eframe::egui::{Color32, RichText};
+use crate::i18n::Texts;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SampleKind {
+pub(crate) enum SampleKind {
     MixedProse,
     Code,
     WeakSignals,
@@ -14,15 +12,7 @@ enum SampleKind {
 impl SampleKind {
     const ALL: [Self; 3] = [Self::MixedProse, Self::Code, Self::WeakSignals];
 
-    fn key(self) -> &'static str {
-        match self {
-            Self::MixedProse => "mixed-prose",
-            Self::Code => "code",
-            Self::WeakSignals => "weak-signals",
-        }
-    }
-
-    fn title(self, texts: &Texts) -> &'static str {
+    pub(crate) fn title(self, texts: &Texts) -> &'static str {
         match self {
             Self::MixedProse => texts.acceptance_sample_mixed,
             Self::Code => texts.acceptance_sample_code,
@@ -69,85 +59,99 @@ English punctuation: should bias English."#
     }
 }
 
-struct SampleResult {
-    line_text: String,
-    line_number: usize,
-    column: usize,
-    current_char: Option<char>,
-    mode: Option<String>,
-    reason: Option<String>,
+#[derive(Clone)]
+pub(crate) struct SampleResult {
+    pub(crate) line_text: String,
+    pub(crate) line_number: usize,
+    pub(crate) column: usize,
+    pub(crate) current_char: Option<char>,
+    pub(crate) mode: Option<String>,
+    pub(crate) reason: Option<String>,
 }
 
-struct Sample {
+/// One read-only sample with a probe cursor placed by clicking in the UI.
+/// The sample text itself is fixed; only the probe offset changes.
+pub(crate) struct ProbeSample {
     kind: SampleKind,
-    text: String,
+    probe: usize,
     result: SampleResult,
 }
 
-impl Sample {
+impl ProbeSample {
     fn new(kind: SampleKind) -> Self {
-        let text = kind.default_text().to_string();
-        let result = classify_at(&text, 0);
-        Self { kind, text, result }
+        let text = kind.default_text();
+        let result = classify_at(text, 0);
+        Self {
+            kind,
+            probe: 0,
+            result,
+        }
     }
 
-    fn reset(&mut self) {
-        self.text = self.kind.default_text().to_string();
-        self.result = classify_at(&self.text, 0);
+    pub(crate) fn kind(&self) -> SampleKind {
+        self.kind
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, language: Language) {
-        let texts = language.texts();
+    pub(crate) fn text(&self) -> &'static str {
+        self.kind.default_text()
+    }
 
-        card(ui, self.kind.title(texts), |ui| {
-            let output = egui::TextEdit::multiline(&mut self.text)
-                .id_salt(("acceptance-sample", self.kind.key()))
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(6)
-                .desired_width(f32::INFINITY)
-                .show(ui);
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> usize {
+        self.probe
+    }
 
-            let focused = output.response.has_focus();
-            if let Some(range) = output.cursor_range {
-                let cursor = range.primary.index.0.min(self.text.chars().count());
-                self.result = classify_at(&self.text, cursor);
-            }
+    pub(crate) fn result(&self) -> &SampleResult {
+        &self.result
+    }
 
-            draw_result(ui, &self.result, language, focused);
-        });
+    /// Move the probe to `offset` (clamped to text length). Returns whether it moved.
+    pub(crate) fn set_probe(&mut self, offset: usize) -> bool {
+        let offset = offset.min(self.text().chars().count());
+        if offset == self.probe {
+            return false;
+        }
+        self.probe = offset;
+        self.result = classify_at(self.text(), offset);
+        true
     }
 }
 
-pub struct AcceptancePage {
-    samples: Vec<Sample>,
+pub(crate) struct AcceptancePage {
+    samples: Vec<ProbeSample>,
 }
 
 impl AcceptancePage {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            samples: SampleKind::ALL.into_iter().map(Sample::new).collect(),
+            samples: SampleKind::ALL.into_iter().map(ProbeSample::new).collect(),
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, language: Language) {
-        let texts = language.texts();
-        card(ui, texts.acceptance_title, |ui| {
-            ui.add(egui::Label::new(RichText::new(texts.acceptance_hint).small().weak()).wrap());
-            ui.add_space(4.0);
-            if ui.button(texts.acceptance_reset_samples).clicked() {
-                for sample in &mut self.samples {
-                    sample.reset();
-                }
-            }
-        });
+    pub(crate) fn samples(&self) -> &[ProbeSample] {
+        &self.samples
+    }
 
-        for sample in &mut self.samples {
-            sample.ui(ui, language);
-        }
+    pub(crate) fn samples_mut(&mut self) -> &mut [ProbeSample] {
+        &mut self.samples
     }
 }
 
-fn classify_at(text: &str, cursor_chars: usize) -> SampleResult {
+/// Convert a UTF-8 byte offset (as returned by the input's `selected_range`)
+/// into a character offset for classification. Offsets that fall inside a
+/// multi-byte character count up to (not through) that character.
+pub(crate) fn char_offset_of_byte(text: &str, byte_offset: usize) -> usize {
+    let mut count = 0usize;
+    for (index, _) in text.char_indices() {
+        if index >= byte_offset {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+pub(crate) fn classify_at(text: &str, cursor_chars: usize) -> SampleResult {
     let (line_text, line_number, column) = line_at_cursor(text, cursor_chars);
     let current_char = column
         .checked_sub(1)
@@ -206,79 +210,7 @@ fn line_at_cursor(text: &str, cursor_chars: usize) -> (String, usize, usize) {
     (line_text, line_number, column)
 }
 
-fn draw_result(ui: &mut egui::Ui, result: &SampleResult, language: Language, focused: bool) {
-    let texts = language.texts();
-    let mode_text = result
-        .mode
-        .as_deref()
-        .map(|mode| language.mode_label(Some(mode)))
-        .unwrap_or(texts.mode_ambiguous);
-    let accent = match result.mode.as_deref() {
-        Some("chinese") => Color32::from_rgb(176, 66, 48),
-        Some("english") => Color32::from_rgb(35, 95, 155),
-        _ => Color32::from_rgb(110, 116, 128),
-    };
-
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(texts.target_mode).strong());
-                ui.label(RichText::new(mode_text).strong().size(18.0).color(accent));
-                if result.mode.is_none() {
-                    ui.label(RichText::new(texts.acceptance_keep_current).small().weak());
-                }
-                if focused {
-                    ui.label(RichText::new(texts.acceptance_testing).small().weak());
-                }
-            });
-
-            if let Some(reason) = &result.reason {
-                ui.add(
-                    egui::Label::new(format!(
-                        "{}{}{}",
-                        texts.reason_label,
-                        texts.label_separator,
-                        language.reason_label(reason)
-                    ))
-                    .wrap(),
-                );
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{}{}{}",
-                    texts.line_number_label, texts.label_separator, result.line_number
-                ));
-                ui.label(format!(
-                    "{}{}{}",
-                    texts.cursor_label, texts.label_separator, result.column
-                ));
-                ui.label(format!(
-                    "{}{}{}",
-                    texts.current_char_label,
-                    texts.label_separator,
-                    current_char_display(result.current_char, texts)
-                ));
-            });
-
-            let line_preview = if result.line_text.is_empty() {
-                texts.empty_line.to_string()
-            } else {
-                line_with_cursor(&result.line_text, result.column)
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(texts.result_line_label).small().strong());
-                ui.add(egui::Label::new(RichText::new(line_preview).monospace()).wrap());
-            });
-        });
-}
-
-fn current_char_display(ch: Option<char>, texts: &Texts) -> String {
+pub(crate) fn current_char_display(ch: Option<char>, texts: &Texts) -> String {
     match ch {
         None => texts.start_of_line.to_string(),
         Some(' ') => "␠".to_string(),
@@ -288,7 +220,7 @@ fn current_char_display(ch: Option<char>, texts: &Texts) -> String {
     }
 }
 
-fn line_with_cursor(line: &str, column: usize) -> String {
+pub(crate) fn line_with_cursor(line: &str, column: usize) -> String {
     let column = column.min(line.chars().count());
     let mut preview = String::new();
 
@@ -303,19 +235,6 @@ fn line_with_cursor(line: &str, column: usize) -> String {
     }
 
     preview
-}
-
-fn card(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::same(12))
-        .corner_radius(egui::CornerRadius::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).strong().size(16.0));
-            ui.add_space(4.0);
-            contents(ui);
-        });
-    ui.add_space(10.0);
 }
 
 #[cfg(test)]
@@ -407,5 +326,42 @@ mod tests {
         assert_eq!(line_with_cursor("abc", 0), "│abc");
         assert_eq!(line_with_cursor("abc", 1), "a│bc");
         assert_eq!(line_with_cursor("abc", 3), "abc│");
+    }
+
+    #[test]
+    fn char_offset_of_byte_handles_cjk_and_bounds() {
+        let text = "中文ab行";
+        // '中' = 3 bytes, '文' = 3 bytes, 'a' = 1, 'b' = 1, '行' = 3
+        assert_eq!(char_offset_of_byte(text, 0), 0);
+        assert_eq!(char_offset_of_byte(text, 3), 1);
+        assert_eq!(char_offset_of_byte(text, 6), 2);
+        assert_eq!(char_offset_of_byte(text, 7), 3);
+        assert_eq!(char_offset_of_byte(text, 11), 5);
+        // Beyond the end and inside a multi-byte char clamp safely.
+        assert_eq!(char_offset_of_byte(text, 999), 5);
+        assert_eq!(char_offset_of_byte(text, 4), 2);
+        assert_eq!(char_offset_of_byte("", 0), 0);
+    }
+
+    #[test]
+    fn probe_sample_reclassifies_on_probe_move() {
+        let mut sample = ProbeSample::new(SampleKind::MixedProse);
+        assert_eq!(sample.probe(), 0);
+        assert_eq!(sample.result().mode.as_deref(), Some("chinese"));
+
+        // Probe at the start of the second (English) line.
+        let english_start = sample
+            .text()
+            .chars()
+            .position(|ch| ch == 'T')
+            .expect("second line start");
+        assert!(sample.set_probe(english_start));
+        assert_eq!(sample.probe(), english_start);
+        assert_eq!(sample.result().mode.as_deref(), Some("english"));
+
+        // Clamping beyond the end and no-op moves are handled.
+        assert!(sample.set_probe(10_000));
+        assert_eq!(sample.probe(), sample.text().chars().count());
+        assert!(!sample.set_probe(sample.probe()));
     }
 }

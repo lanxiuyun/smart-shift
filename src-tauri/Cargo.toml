@@ -14,10 +14,11 @@ winresource = "0.1"
 name = "smart_shift_lib"
 
 [dependencies]
-eframe = "0.37"
+gpui-kit = "0.11.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+raw-window-handle = "0.6"
 log = "0.4"
 env_logger = "0.11"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
