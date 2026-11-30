@@ -5,8 +5,8 @@ fn main() {
     resource.set("FileDescription", "Smart Shift IME auto-switcher");
     resource.set("InternalName", "smart-shift");
     resource.set("OriginalFilename", "smart-shift.exe");
-    resource.set("FileVersion", "0.1.0");
-    resource.set("ProductVersion", "0.1.0");
+    resource.set("FileVersion", "26.11.30");
+    resource.set("ProductVersion", "26.11.30");
 
     if let Err(error) = resource.compile() {
         println!("cargo:warning=failed to embed Windows icon: {error}");

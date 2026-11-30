@@ -1,6 +1,6 @@
 [package]
 name = "smart-shift"
-version = "0.1.0"
+version = "26.11.30"
 description = "Automatic Chinese/English IME switching for Windows"
 authors = ["you"]
 edition = "2021"

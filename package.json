@@ -1,7 +1,7 @@
 {
   "name": "smart-shift",
   "private": true,
-  "version": "0.1.0",
+  "version": "26.11.30",
   "scripts": {
     "dev": "cargo watch -C src-tauri -w src -w Cargo.toml -w build.rs -s ..\\scripts\\dev-run.cmd",
     "build": "cargo build --release --manifest-path src-tauri/Cargo.toml",
