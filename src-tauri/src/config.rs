@@ -21,6 +21,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub launch_on_startup: bool,
     pub blacklist: Vec<String>,
+    #[serde(default)]
+    pub whitelist: Vec<String>,
     pub whitelist_mode: bool,
     #[serde(default)]
     pub language: Language,
@@ -35,6 +37,7 @@ impl Default for AppConfig {
             auto_start: true,
             launch_on_startup: false,
             blacklist: Vec::new(),
+            whitelist: Vec::new(),
             whitelist_mode: false,
             language: Language::Zh,
             theme: Theme::Dark,
@@ -51,12 +54,15 @@ impl AppConfig {
     }
 
     pub fn is_app_allowed(&self, process_name: &str) -> bool {
-        let name = process_name.to_lowercase();
-        let list: Vec<String> = self.blacklist.iter().map(|s| s.to_lowercase()).collect();
         if self.whitelist_mode {
-            list.contains(&name)
+            self.whitelist
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(process_name))
         } else {
-            !list.contains(&name)
+            !self
+                .blacklist
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(process_name))
         }
     }
 }
@@ -75,8 +81,12 @@ pub fn config_path() -> Result<PathBuf, String> {
 pub fn load_config() -> AppConfig {
     if let Ok(path) = config_path() {
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(config) = serde_json::from_str(&text) {
-                return config;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                let has_whitelist = value.get("whitelist").is_some();
+                if let Ok(mut config) = serde_json::from_value(value) {
+                    migrate_legacy_whitelist(&mut config, has_whitelist);
+                    return config;
+                }
             }
         }
     }
@@ -106,7 +116,17 @@ fn load_legacy_tauri_config() -> Option<AppConfig> {
     let path = base.join("com.lanxiuyun.smart-shift").join(CONFIG_FILE);
     let text = fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    serde_json::from_value(value.get(LEGACY_CONFIG_KEY)?.clone()).ok()
+    let legacy = value.get(LEGACY_CONFIG_KEY)?.clone();
+    let has_whitelist = legacy.get("whitelist").is_some();
+    let mut config: AppConfig = serde_json::from_value(legacy).ok()?;
+    migrate_legacy_whitelist(&mut config, has_whitelist);
+    Some(config)
+}
+
+fn migrate_legacy_whitelist(config: &mut AppConfig, has_whitelist: bool) {
+    if !has_whitelist && config.whitelist_mode {
+        config.whitelist = std::mem::take(&mut config.blacklist);
+    }
 }
 
 #[cfg(test)]
@@ -139,5 +159,46 @@ mod tests {
 
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed.language, Language::En);
+    }
+
+    #[test]
+    fn blacklist_mode_uses_blacklist_only() {
+        let config = AppConfig {
+            blacklist: vec!["Wave.exe".to_string()],
+            whitelist: vec!["Code.exe".to_string()],
+            ..AppConfig::default()
+        };
+
+        assert!(!config.is_app_allowed("wave.exe"));
+        assert!(config.is_app_allowed("code.exe"));
+        assert!(config.is_app_allowed("notepad.exe"));
+    }
+
+    #[test]
+    fn whitelist_mode_uses_whitelist_only() {
+        let config = AppConfig {
+            blacklist: vec!["Wave.exe".to_string()],
+            whitelist: vec!["Code.exe".to_string()],
+            whitelist_mode: true,
+            ..AppConfig::default()
+        };
+
+        assert!(!config.is_app_allowed("wave.exe"));
+        assert!(config.is_app_allowed("code.exe"));
+        assert!(!config.is_app_allowed("notepad.exe"));
+    }
+
+    #[test]
+    fn legacy_whitelist_entries_move_from_shared_list() {
+        let mut config = AppConfig {
+            blacklist: vec!["Code.exe".to_string()],
+            whitelist_mode: true,
+            ..AppConfig::default()
+        };
+
+        migrate_legacy_whitelist(&mut config, false);
+
+        assert!(config.blacklist.is_empty());
+        assert_eq!(config.whitelist, vec!["Code.exe"]);
     }
 }

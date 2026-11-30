@@ -3,7 +3,7 @@ use crate::acceptance::{
 };
 use crate::config::{self, AppConfig, Theme};
 use crate::i18n::{fill, Language};
-use crate::platform::windows::{set_launch_on_startup, WindowsImeController};
+use crate::platform::windows::set_launch_on_startup;
 use crate::SharedState;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -11,9 +11,7 @@ use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IconName, Sizable, Size, ThemeMode};
 use gpui_kit::*;
@@ -28,8 +26,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetForegroundWindow, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOW,
+    SetForegroundWindow, SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 const MENU_OPEN: &str = "smart-shift-open";
@@ -293,7 +292,6 @@ fn set_window_title(window: &Window, title: &str) {
 struct Panel {
     shared: Arc<SharedState>,
     config_edit: AppConfig,
-    ime_mode: Option<String>,
     poll_input: Entity<InputState>,
     app_input: Entity<InputState>,
     error: Option<String>,
@@ -325,7 +323,12 @@ impl Panel {
             state.set_value(poll_value, window, cx);
             state
         });
-        let app_input = cx.new(|cx| InputState::new(window, cx).placeholder(texts.app_name_hint));
+        let app_hint = if config_edit.whitelist_mode {
+            texts.whitelist_app_hint
+        } else {
+            texts.blacklist_app_hint
+        };
+        let app_input = cx.new(|cx| InputState::new(window, cx).placeholder(app_hint));
 
         // Read-only textareas host the acceptance samples; the probe cursor is
         // the textarea's native caret, updated on every state notification.
@@ -344,15 +347,30 @@ impl Panel {
             })
             .collect::<Vec<_>>();
 
-        let mut subscriptions = vec![cx.subscribe_in(
-            &app_input,
-            window,
-            |this: &mut Self, _, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_app(window, cx);
-                }
-            },
-        )];
+        let mut subscriptions = vec![
+            cx.subscribe_in(
+                &poll_input,
+                window,
+                |this: &mut Self, _, event: &InputEvent, _, cx: &mut Context<Self>| {
+                    if matches!(event, InputEvent::Change) {
+                        this.save_poll_interval(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &app_input,
+                window,
+                |this: &mut Self,
+                 _,
+                 event: &InputEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Self>| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.add_app(window, cx);
+                    }
+                },
+            ),
+        ];
         for (index, state) in sample_states.iter().enumerate() {
             subscriptions.push(cx.observe(
                 state,
@@ -365,7 +383,6 @@ impl Panel {
         let mut panel = Self {
             shared,
             config_edit,
-            ime_mode: None,
             poll_input,
             app_input,
             error: None,
@@ -377,7 +394,7 @@ impl Panel {
             _subscriptions: subscriptions,
         };
 
-        // Sample IME mode and today's log path once per second while visible.
+        // Refresh today's log path once per second while visible.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -399,11 +416,6 @@ impl Panel {
     }
 
     fn refresh_runtime(&mut self) {
-        self.ime_mode = WindowsImeController::new()
-            .current_mode()
-            .map(|mode| mode.to_string())
-            .ok();
-
         let texts = self.config_edit.language.texts();
         self.log_file_path = self
             .shared
@@ -431,11 +443,14 @@ impl Panel {
         }
     }
 
-    fn save_config_edit(&mut self, cx: &mut Context<Self>) {
+    fn save_poll_interval(&mut self, cx: &mut Context<Self>) {
         let poll_text = self.poll_input.read(cx).value().trim().to_string();
         match poll_text.parse::<u64>() {
-            Ok(value) => self.config_edit.poll_interval_ms = value,
-            Err(_) => {
+            Ok(value) if (50..=1000).contains(&value) => {
+                self.config_edit.poll_interval_ms = value;
+                self.persist_config(cx);
+            }
+            _ => {
                 self.error = Some(
                     self.config_edit
                         .language
@@ -444,23 +459,26 @@ impl Panel {
                         .to_string(),
                 );
                 cx.notify();
-                return;
             }
         }
+    }
 
+    fn persist_config(&mut self, cx: &mut Context<Self>) -> bool {
         match config::save_config(&self.config_edit) {
             Ok(()) => {
                 if let Ok(mut shared_config) = self.shared.app_config.write() {
                     *shared_config = self.config_edit.clone();
                 }
-                self.error = match set_launch_on_startup(self.config_edit.launch_on_startup) {
-                    Ok(()) => None,
-                    Err(error) => Some(error),
-                };
+                self.error = None;
+                cx.notify();
+                true
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
         }
-        cx.notify();
     }
 
     fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
@@ -469,7 +487,7 @@ impl Panel {
         }
 
         self.config_edit.language = language;
-        self.save_config_edit(cx);
+        self.persist_config(cx);
 
         let texts = language.texts();
         if let Some(globals) = cx.try_global::<AppGlobals>() {
@@ -489,34 +507,21 @@ impl Panel {
 
     fn add_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.app_input.read(cx).value().trim().to_string();
-        if name.is_empty()
-            || self
-                .config_edit
-                .blacklist
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case(&name))
-        {
+        let list = if self.config_edit.whitelist_mode {
+            &mut self.config_edit.whitelist
+        } else {
+            &mut self.config_edit.blacklist
+        };
+        if name.is_empty() || list.iter().any(|item| item.eq_ignore_ascii_case(&name)) {
             return;
         }
 
-        self.config_edit.blacklist.push(name);
+        list.push(name);
         self.app_input.update(cx, |state, state_cx| {
             state.set_value(String::new(), window, state_cx);
         });
+        self.persist_config(cx);
         cx.notify();
-    }
-
-    fn reset_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let language = self.config_edit.language;
-        let theme = self.config_edit.theme;
-        self.config_edit = AppConfig::default();
-        self.config_edit.language = language;
-        self.config_edit.theme = theme;
-        let poll_value = self.config_edit.poll_interval_ms.to_string();
-        self.poll_input.update(cx, |state, state_cx| {
-            state.set_value(poll_value, window, state_cx);
-        });
-        self.save_config_edit(cx);
     }
 
     fn open_log_folder(&mut self, cx: &mut Context<Self>) {
@@ -534,6 +539,41 @@ impl Panel {
                 self.error = Some(fill(texts.open_log_folder_failed, "error", error))
             }
         }
+        cx.notify();
+    }
+
+    fn open_today_log(&mut self, cx: &mut Context<Self>) {
+        let texts = self.config_edit.language.texts();
+        let path = self.log_file_path.clone();
+        if path.is_empty() || path == texts.log_file_unavailable {
+            self.error = Some(texts.today_log_not_ready.to_string());
+            cx.notify();
+            return;
+        }
+        if !std::path::Path::new(&path).is_file() {
+            self.error = Some(texts.today_log_not_ready.to_string());
+            cx.notify();
+            return;
+        }
+
+        let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR::from_raw(operation.as_ptr()),
+                PCWSTR::from_raw(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let result_code = result.0 as usize;
+        self.error = if result_code > 32 {
+            None
+        } else {
+            Some(fill(texts.open_today_log_failed, "error", result_code))
+        };
         cx.notify();
     }
 }
@@ -608,7 +648,7 @@ impl Render for Panel {
                                     ThemeMode::Dark => Theme::Dark,
                                     ThemeMode::Light => Theme::Light,
                                 };
-                                panel.save_config_edit(cx);
+                                panel.persist_config(cx);
                             });
                             gpui_kit::component::Theme::change(next, None, cx);
                             cx.refresh_windows();
@@ -722,7 +762,6 @@ impl Panel {
         let texts = language.texts();
         let theme = cx.theme();
         let muted_foreground = theme.muted_foreground;
-        let mono_font = theme.mono_font_family.clone();
         let paused = self.shared.watcher_control.is_paused();
         let status_color = if paused {
             theme.warning
@@ -747,12 +786,12 @@ impl Panel {
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .child(Label::new(texts.watcher_label))
                 .child(
                     h_flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(Label::new(texts.watcher_label))
                         .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(status_color))
                         .child(
                             div()
@@ -761,58 +800,275 @@ impl Panel {
                                 .text_color(status_color)
                                 .child(status_text),
                         )
-                        .child(div().w(px(12.)))
-                        .child(Label::new(texts.current_ime_label))
-                        .child(
-                            Tag::secondary()
-                                .child(language.mode_label(self.ime_mode.as_deref()).to_string()),
-                        ),
-                )
-                .child(
-                    Button::new("pause-toggle")
-                        .label(if paused {
-                            texts.resume_watcher
-                        } else {
-                            texts.pause_watcher
-                        })
-                        .on_click({
+                        .child(Switch::new("watcher-enabled").checked(!paused).on_click({
                             let panel = panel.clone();
-                            move |_, _, cx| {
+                            move |checked: &bool, _, cx| {
                                 panel.update(cx, |panel, cx| {
-                                    panel.shared.watcher_control.toggle_paused();
+                                    panel.shared.watcher_control.set_paused(!*checked);
                                     cx.notify();
                                 });
                             }
+                        })),
+                ),
+        );
+
+        // Application policy card.
+        let whitelist_mode = self.config_edit.whitelist_mode;
+        let active_color = if whitelist_mode {
+            theme.success
+        } else {
+            theme.danger
+        };
+        let active_chip_bg = if whitelist_mode {
+            theme.button_success
+        } else {
+            theme.button_danger
+        };
+        let policy_description = if whitelist_mode {
+            texts.policy_whitelist_description
+        } else {
+            texts.policy_blacklist_description
+        };
+        let active_apps = if whitelist_mode {
+            &self.config_edit.whitelist
+        } else {
+            &self.config_edit.blacklist
+        };
+
+        let blacklist_button = Button::new("policy-blacklist")
+            .accessibility_label(texts.policy_blacklist_name)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(theme.danger),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .child(texts.policy_blacklist_name),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .min_w(px(20.))
+                            .h(px(20.))
+                            .rounded_md()
+                            .bg(theme.background)
+                            .child(self.config_edit.blacklist.len().to_string()),
+                    ),
+            )
+            .on_click({
+                let panel = panel.clone();
+                move |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.config_edit.whitelist_mode = false;
+                        let hint = panel.config_edit.language.texts().blacklist_app_hint;
+                        panel.app_input.update(cx, |state, state_cx| {
+                            state.set_placeholder(hint, window, state_cx);
+                        });
+                        panel.persist_config(cx);
+                        cx.notify();
+                    });
+                }
+            });
+        let blacklist_button = if whitelist_mode {
+            blacklist_button.ghost()
+        } else {
+            blacklist_button.secondary()
+        };
+
+        let whitelist_button = Button::new("policy-whitelist")
+            .accessibility_label(texts.policy_whitelist_name)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(theme.success),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .child(texts.policy_whitelist_name),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .min_w(px(20.))
+                            .h(px(20.))
+                            .rounded_md()
+                            .bg(theme.background)
+                            .child(self.config_edit.whitelist.len().to_string()),
+                    ),
+            )
+            .on_click({
+                let panel = panel.clone();
+                move |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.config_edit.whitelist_mode = true;
+                        let hint = panel.config_edit.language.texts().whitelist_app_hint;
+                        panel.app_input.update(cx, |state, state_cx| {
+                            state.set_placeholder(hint, window, state_cx);
+                        });
+                        panel.persist_config(cx);
+                        cx.notify();
+                    });
+                }
+            });
+        let whitelist_button = if whitelist_mode {
+            whitelist_button.secondary()
+        } else {
+            whitelist_button.ghost()
+        };
+
+        let mode_switch = h_flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(theme.muted)
+            .child(blacklist_button)
+            .child(whitelist_button);
+
+        let mut app_chips: Vec<AnyElement> = Vec::new();
+        for (index, name) in active_apps.iter().enumerate() {
+            let mode_id = if whitelist_mode {
+                "whitelist"
+            } else {
+                "blacklist"
+            };
+            app_chips.push(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(active_color)
+                    .bg(active_chip_bg)
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(active_color),
+                    )
+                    .child(div().text_size(px(14.)).child(name.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!("{mode_id}-app-{index}")))
+                            .label("×")
+                            .text()
+                            .with_size(Size::Small)
+                            .on_click({
+                                let panel = panel.clone();
+                                move |_, _, cx| {
+                                    panel.update(cx, |panel, cx| {
+                                        let list = if panel.config_edit.whitelist_mode {
+                                            &mut panel.config_edit.whitelist
+                                        } else {
+                                            &mut panel.config_edit.blacklist
+                                        };
+                                        list.remove(index);
+                                        panel.persist_config(cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let apps_content: AnyElement = if app_chips.is_empty() {
+            h_flex()
+                .min_h(px(56.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(muted_foreground)
+                        .child(if whitelist_mode {
+                            texts.no_whitelist_apps
+                        } else {
+                            texts.no_blacklist_apps
                         }),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(app_chips)
+                .into_any_element()
+        };
+
+        let policy_title = div()
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.foreground)
+            .child(texts.policy_title);
+        let policy_card = section_card("policy-card", policy_title, cx).child(
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(muted_foreground)
+                                .child(policy_description),
+                        )
+                        .child(mode_switch),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Input::new(&self.app_input).with_size(Size::Large).flex_1())
+                        .child(
+                            Button::new("add-app")
+                                .label(texts.add)
+                                .primary()
+                                .with_size(Size::Large)
+                                .on_click({
+                                    let panel = panel.clone();
+                                    move |_, window, cx| {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.add_app(window, cx)
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(56.))
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .child(apps_content),
                 ),
         );
 
         // Configuration card.
-        let mut chip_row_children: Vec<AnyElement> = Vec::new();
-        for (index, name) in self.config_edit.blacklist.iter().enumerate() {
-            chip_row_children.push(
-                Button::new(SharedString::from(format!("app-{index}")))
-                    .label(format!("{name} ×"))
-                    .with_size(Size::Small)
-                    .outline()
-                    .on_click({
-                        let panel = panel.clone();
-                        move |_, _, cx| {
-                            panel.update(cx, |panel, cx| {
-                                panel.config_edit.blacklist.remove(index);
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .into_any_element(),
-            );
-        }
-        let empty_message = if self.config_edit.whitelist_mode {
-            texts.no_whitelist_apps
-        } else {
-            texts.no_blacklist_apps
-        };
-
         let config_card = section_card("config-card", texts.configuration_title, cx).child(
             v_flex()
                 .gap_2()
@@ -820,7 +1076,20 @@ impl Panel {
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child(Label::new(texts.poll_interval))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(Label::new(texts.poll_interval))
+                                .child(
+                                    Button::new("poll-interval-info")
+                                        .icon(IconName::Info)
+                                        .ghost()
+                                        .with_size(Size::Small)
+                                        .accessibility_label(texts.poll_interval_restart_hint)
+                                        .tooltip(texts.poll_interval_restart_hint),
+                                ),
+                        )
                         .child(div().w(px(140.)).child(NumberInput::new(&self.poll_input))),
                 )
                 .child(
@@ -836,7 +1105,7 @@ impl Panel {
                                     move |checked: &bool, _, cx| {
                                         panel.update(cx, |panel, cx| {
                                             panel.config_edit.auto_start = *checked;
-                                            cx.notify();
+                                            panel.persist_config(cx);
                                         });
                                     }
                                 }),
@@ -855,107 +1124,14 @@ impl Panel {
                                     move |checked: &bool, _, cx| {
                                         panel.update(cx, |panel, cx| {
                                             panel.config_edit.launch_on_startup = *checked;
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(texts.whitelist_mode)
-                        .child(
-                            Switch::new("whitelist-mode")
-                                .checked(self.config_edit.whitelist_mode)
-                                .on_click({
-                                    let panel = panel.clone();
-                                    move |checked: &bool, _, cx| {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.config_edit.whitelist_mode = *checked;
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-                .child(Separator::horizontal())
-                .child(texts.app_list)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Input::new(&self.app_input).w(px(260.)))
-                        .child(
-                            Button::new("add-app")
-                                .label(texts.add)
-                                .with_size(Size::Small)
-                                .on_click({
-                                    let panel = panel.clone();
-                                    move |_, window, cx| {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.add_app(window, cx)
-                                        });
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(chip_row_children),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(muted_foreground)
-                        .child(empty_message),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(muted_foreground)
-                                .child(texts.configuration_hint),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("reset-config")
-                                        .label(texts.reset)
-                                        .with_size(Size::Small)
-                                        .on_click({
-                                            let panel = panel.clone();
-                                            move |_, window, cx| {
-                                                panel.update(cx, |panel, cx| {
-                                                    panel.reset_config(window, cx)
-                                                });
+                                            if panel.persist_config(cx) {
+                                                panel.error =
+                                                    set_launch_on_startup(*checked).err();
+                                                cx.notify();
                                             }
-                                        }),
-                                )
-                                .child(
-                                    Button::new("save-config")
-                                        .label(texts.save)
-                                        .primary()
-                                        .with_size(Size::Small)
-                                        .on_click({
-                                            let panel = panel.clone();
-                                            move |_, _, cx| {
-                                                panel.update(cx, |panel, cx| {
-                                                    panel.save_config_edit(cx)
-                                                });
-                                            }
-                                        }),
-                                ),
+                                        });
+                                    }
+                                }),
                         ),
                 ),
         );
@@ -965,10 +1141,28 @@ impl Panel {
         let logs_card = section_card("logs-card", texts.logs_title, cx).child(v_flex()
                 .gap_2()
                 .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(muted_foreground)
-                        .child(texts.logs_hint),
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(texts.today_file),
+                        )
+                        .child(
+                            Button::new("open-today-log")
+                                .label(log_path.clone())
+                                .link()
+                                .with_size(Size::Small)
+                                .on_click({
+                                    let panel = panel.clone();
+                                    move |_, _, cx| {
+                                        panel.update(cx, |panel, cx| panel.open_today_log(cx));
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -1001,25 +1195,6 @@ impl Panel {
                                     }
                                 }),
                         ),
-                )
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(texts.today_file),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_family(mono_font.clone())
-                                .text_color(muted_foreground)
-                                .child(log_path),
-                        ),
                 ),
         );
 
@@ -1028,6 +1203,7 @@ impl Panel {
             .children(vec![
                 compatibility_notice,
                 runtime_card.into_any_element(),
+                policy_card.into_any_element(),
                 config_card.into_any_element(),
                 logs_card.into_any_element(),
             ])

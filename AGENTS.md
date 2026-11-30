@@ -397,11 +397,11 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
 - **Tray menu**: `Open`, `Pause / Resume`, `Quit`.
 - **Close button**: hides the window while the tray exists; exits if tray creation failed.
 - **Quit**: sets `quit_requested`, stops the watcher, and closes the viewport.
-- **Panel tabs**: Overview and Acceptance. Overview holds watcher status, configuration (poll interval, auto start, launch on startup, whitelist, app list, save/reset), and the log card (today's path, open folder, copy path). Startup always opens on Overview, including `--show`. There is no debug switch and no live log view: the log file always records events plus per-poll traces, and the terminal is the developer view.
+- **Panel tabs**: Overview and Acceptance. Overview holds watcher status, an app policy card with independent blacklist/whitelist modes and counts, configuration (poll interval, auto start, launch on startup), and the log card (clickable today's file, open folder, copy path). Startup always opens on Overview, including `--show`. There is no debug switch and no live log view: the log file always records events plus per-poll traces, and the terminal is the developer view.
 - **Acceptance page**: three read-only mixed Chinese/English samples. Clicking any character places the probe cursor and updates the current line preview, line number, line offset, current character, target mode, and classifier reason in real time. The page shows the raw classifier decision; the watcher still preserves the current mode on weak-signal blank lines.
-- **Overview refresh**: current IME mode is sampled once per second only while the window is visible.
-- **Configuration**: saved to JSON immediately on Save/Reset. Poll interval changes take effect after restart.
-- **Launch on startup**: `launch_on_startup` registers/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\smart-shift` (quoted exe path, no arguments, so boot launches stay hidden in the tray) on Save/Reset via `set_launch_on_startup` in `platform/windows.rs`.
+- **Overview refresh**: the log file path is refreshed once per second only while the window is visible.
+- **Configuration**: saved to JSON automatically on every change. Poll interval changes take effect after restart.
+- **Launch on startup**: `launch_on_startup` registers/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\smart-shift` (quoted exe path, no arguments, so boot launches stay hidden in the tray) when toggled via `set_launch_on_startup` in `platform/windows.rs`.
 - **Language**: Chinese is the default. The header switch updates the panel and tray menu immediately and persists in config.
 - **Theme**: dark by default. The header sun/moon button toggles dark/light immediately and persists in config.
 
@@ -412,6 +412,7 @@ Named Pipe: `\\.\pipe\smart-shift-vscode`
   "auto_start": true,
   "launch_on_startup": false,
   "blacklist": [],
+  "whitelist": [],
   "whitelist_mode": false,
   "language": "zh",
   "theme": "dark"
