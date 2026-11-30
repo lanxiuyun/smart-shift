@@ -735,6 +735,11 @@ impl Panel {
             texts.status_running
         };
 
+        let compatibility_notice = Alert::warning("compatibility-notice", texts.unsupported_apps)
+            .title(texts.compatibility_title)
+            .with_size(Size::Small)
+            .into_any_element();
+
         // Runtime card.
         let runtime_card = section_card("runtime-card", texts.runtime_title, cx).child(
             h_flex()
@@ -1020,7 +1025,12 @@ impl Panel {
 
         v_flex()
             .gap_4()
-            .children(vec![runtime_card, config_card, logs_card])
+            .children(vec![
+                compatibility_notice,
+                runtime_card.into_any_element(),
+                config_card.into_any_element(),
+                logs_card.into_any_element(),
+            ])
             .into_any_element()
     }
 
