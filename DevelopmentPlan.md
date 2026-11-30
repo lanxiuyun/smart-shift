@@ -23,8 +23,10 @@ Windows 平台的后台输入法自动切换工具：光标进入中文/英文�
 
 ## 兼容性现状
 
+- [x] 记事本等 Win32 Edit / RichEdit 输入框
 - [x] VS Code / Cursor / Obsidian（VS Code 扩展）
 - [x] Chrome 输入框（UIA TextPattern 路径；Edge 未单独验证，同为 Chromium）
+- [ ] 企业微信（暂不支持）
 - [ ] Office / WPS
 - [ ] 更多 Electron 应用
 
